@@ -277,4 +277,128 @@ describe('Process Message', function () {
             });
         }
     });
+
+    describe('Parse MQTT v5 user properties', function () {
+        const tests = [
+            // Plain string value
+            {
+                name: 'single string value',
+                userProperties: {
+                    foo: 'bar',
+                },
+                expected: {
+                    'payload__type': 'empty',
+                    'userproperty.foo__type': 'string',
+                    'userproperty.foo__string': 'bar',
+                },
+            },
+
+            // Numeric string value gets type casted
+            {
+                name: 'numeric string value',
+                userProperties: {
+                    count: '42',
+                },
+                expected: {
+                    'payload__type': 'empty',
+                    'userproperty.count__type': 'string',
+                    'userproperty.count__string': '42',
+                    'userproperty.count__number': 42,
+                },
+            },
+
+            // Boolean-like string value gets type casted
+            {
+                name: 'boolean-like string value',
+                userProperties: {
+                    state: 'online',
+                },
+                expected: {
+                    'payload__type': 'empty',
+                    'userproperty.state__type': 'string',
+                    'userproperty.state__string': 'online',
+                    'userproperty.state__boolean': true,
+                    'userproperty.state__number': 1,
+                },
+            },
+
+            // Duplicate key results in an array of values
+            {
+                name: 'duplicate key (array of values)',
+                userProperties: {
+                    tag: [
+                        'a',
+                        '5',
+                    ],
+                },
+                expected: {
+                    'payload__type': 'empty',
+                    'userproperty.tag.0__type': 'string',
+                    'userproperty.tag.0__string': 'a',
+                    'userproperty.tag.1__type': 'string',
+                    'userproperty.tag.1__string': '5',
+                    'userproperty.tag.1__number': 5,
+                },
+            },
+
+            // Multiple user properties
+            {
+                name: 'multiple user properties',
+                userProperties: {
+                    foo: 'bar',
+                    baz: 'true',
+                },
+                expected: {
+                    'payload__type': 'empty',
+                    'userproperty.foo__type': 'string',
+                    'userproperty.foo__string': 'bar',
+                    'userproperty.baz__type': 'string',
+                    'userproperty.baz__string': 'true',
+                    'userproperty.baz__boolean': true,
+                    'userproperty.baz__number': 1,
+                },
+            },
+
+            // Empty user properties object
+            {
+                name: 'no user properties',
+                userProperties: {},
+                expected: {
+                    'payload__type': 'empty',
+                },
+            },
+        ];
+
+        for (const test of tests) {
+            it(`parses ${test.name}`, function () {
+                const point = processMessage('topic', {
+                    payload: Buffer.from(''),
+                    properties: {
+                        userProperties: test.userProperties,
+                    },
+                }, 123);
+
+                expect(point.fields).to.deep.equal(test.expected);
+            });
+        }
+
+        it('combines user properties with a JSON payload', function () {
+            const point = processMessage('topic', {
+                payload: Buffer.from(JSON.stringify({foo: 'bar'})),
+                properties: {
+                    userProperties: {
+                        source: 'sensor-1',
+                    },
+                },
+            }, 123);
+
+            expect(point.fields).to.deep.equal({
+                'payload__type': 'object',
+                'payload.foo__type': 'string',
+                'payload.foo__string': 'bar',
+                'userproperty.source__type': 'string',
+                'userproperty.source__string': 'sensor-1',
+            });
+        });
+    });
 });
