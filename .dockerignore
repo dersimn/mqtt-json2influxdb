@@ -2,16 +2,15 @@
 /test*
 /.nyc_output
 /contrib
-
+/coverage
+/migrate-database.marker.json
 
 ## Git
-/.git
-/.github
-/.gitignore
+.git*
 
 ## Docker
-Dockerfile
-/.dockerignore
+Dockerfile*
+.dockerignore
 
 ## macOS
 .DS_Store
