@@ -20,6 +20,10 @@
 // crashes, run it again with the same options to resume where it left off.
 // The marker file is deleted once the migration completes.
 //
+// Works against InfluxDB 1.x directly. An InfluxDB 2.x target/source works
+// through the v1 compatibility API: create the bucket, a DBRP mapping and a
+// v1-compatible authorization first (influx v1 dbrp create / influx v1 auth create).
+//
 // Shows a progress bar on an interactive terminal; plain per-measurement log
 // lines otherwise. All progress output goes to stderr.
 
@@ -176,8 +180,31 @@ async function main() {
     const marker = loadMarker();
     const done = new Set(marker.done);
 
-    // Make sure the target database exists (CREATE DATABASE is idempotent)
-    await target.createDatabase(decodeURIComponent(new URL(config.targetUrl).pathname.slice(1)));
+    // Make sure the target database exists (CREATE DATABASE is idempotent).
+    // InfluxDB 2.x serves the v1 compatibility API for reads/writes but cannot
+    // create databases through it — there the database (bucket + DBRP mapping)
+    // must exist beforehand, so treat creation as best-effort and verify instead.
+    const targetDatabase = decodeURIComponent(new URL(config.targetUrl).pathname.slice(1));
+    try {
+        await target.createDatabase(targetDatabase);
+    } catch (error) {
+        let names = null;
+        try {
+            names = await target.getDatabaseNames();
+        } catch {
+            // SHOW DATABASES unavailable too — fall through to the warning below
+        }
+
+        if (names?.includes(targetDatabase)) {
+            console.error(`target database '${targetDatabase}' already exists (CREATE DATABASE not supported: ${error.message})`);
+        } else if (names) {
+            throw new Error(`target database '${targetDatabase}' does not exist and cannot be created (${error.message}). `
+                + `On InfluxDB 2.x, create the bucket and a DBRP mapping for '${targetDatabase}' first, e.g.: `
+                + `influx v1 dbrp create --db '${targetDatabase}' --rp autogen --bucket-id <id> --default`);
+        } else {
+            console.error(`warning: cannot create or verify target database '${targetDatabase}' (${error.message}) — continuing; writes will fail if it does not exist`);
+        }
+    }
 
     const tagKeysResult = await source.query('SHOW TAG KEYS');
     const tagKeysByMeasurement = new Map();
