@@ -1,0 +1,385 @@
+#!/usr/bin/env node
+/* eslint-disable no-await-in-loop -- chunks are migrated strictly in sequence */
+// Migrates data written by mqtt-json2influxdb v1.x/v2.x to the v3 schema,
+// streaming directly from the old InfluxDB database into a new one — no
+// intermediate line-protocol files.
+//
+//   v1: tag $RETAIN            → tag mqtt.retain
+//       tag $BROKER_URL        → tag mqtt.url
+//       user properties (tags) → typed fields userproperty.<key>__type/__string/…
+//   v2: field userproperty.<key> (plain string) → same typed fields
+//   v3: points pass through unchanged (safe to re-run)
+//
+// Usage:
+//   node migrate-database.js \
+//       --source-url http://host:8086/mqtt \
+//       --target-url http://host:8086/mqtt_v3 \
+//       --keep-tag room --keep-tag host       # every key you used with --static-tag
+//
+// Progress is checkpointed to a marker file after every chunk; if the script
+// crashes, run it again with the same options to resume where it left off.
+// The marker file is deleted once the migration completes.
+//
+// Shows a progress bar on an interactive terminal; plain per-measurement log
+// lines otherwise. All progress output goes to stderr.
+
+import {
+    readFileSync,
+    writeFileSync,
+    renameSync,
+    unlinkSync,
+} from 'node:fs';
+import process from 'node:process';
+import Influx from 'influx';
+import cliProgress from 'cli-progress';
+import yargs from 'yargs';
+import {hideBin} from 'yargs/helpers';
+import processKeyValue from './lib/process-key-value.js';
+
+const config = yargs(hideBin(process.argv))
+    .usage('Usage: $0 --source-url <url> --target-url <url> [options]')
+    .describe('source-url', 'url of the old (v1/v2 schema) database, e.g. http://host:8086/mqtt')
+    .describe('target-url', 'url of the new (v3 schema) database, created if missing')
+    .describe('keep-tag', 'tag key that must stay an InfluxDB tag; repeat for every key you ever passed via --static-tag').array('keep-tag')
+    .describe('chunk-size', 'points per read/write batch')
+    .describe('from', 'only migrate points with time >= this (ISO 8601 or nanosecond epoch)').string('from')
+    .describe('to', 'only migrate points with time < this (ISO 8601 or nanosecond epoch)').string('to')
+    .describe('marker-file', 'checkpoint file used to resume an interrupted migration')
+    .describe('request-timeout', 'HTTP timeout in milliseconds for single InfluxDB requests')
+    .default({
+        'keep-tag': [],
+        'chunk-size': 5000,
+        'marker-file': 'migrate-database.marker.json',
+        'request-timeout': 600_000,
+    })
+    .demandOption(['source-url', 'target-url'])
+    .version(false)
+    .help('help')
+    .argv;
+
+const RENAME_TAGS = new Map([
+    ['$RETAIN', 'mqtt.retain'],
+    ['$BROKER_URL', 'mqtt.url'],
+]);
+const KEEP_TAGS = new Set(['mqtt.retain', 'mqtt.qos', 'mqtt.dup', 'mqtt.url', ...config.keepTag]);
+
+// The DSN-string constructor cannot carry pool options, so parse the url ourselves
+function influxFromUrl(value, requestTimeout) {
+    const u = new URL(value);
+    const options = {
+        protocol: u.protocol.slice(0, -1),
+        host: u.hostname,
+        pool: {requestTimeout},
+    };
+    if (u.port) {
+        options.port = Number(u.port);
+    }
+
+    if (u.username) {
+        options.username = decodeURIComponent(u.username);
+    }
+
+    if (u.password) {
+        options.password = decodeURIComponent(u.password);
+    }
+
+    if (u.pathname.length > 1) {
+        options.database = decodeURIComponent(u.pathname.slice(1));
+    }
+
+    return new Influx.InfluxDB(options);
+}
+
+// Keep credentials out of terminal output and logs
+function redactUrl(value) {
+    const u = new URL(value);
+    u.password &&= 'xxx';
+    return u.toString();
+}
+
+const source = influxFromUrl(config.sourceUrl, config.requestTimeout);
+const target = influxFromUrl(config.targetUrl, config.requestTimeout);
+
+// InfluxQL quoting
+const quoteId = s => '"' + s.replaceAll('"', '\\"') + '"';
+const quoteString = s => '\'' + s.replaceAll('\\', '\\\\').replaceAll('\'', '\\\'') + '\'';
+
+// ISO 8601 date or nanosecond epoch → nanosecond BigInt
+function parseTime(value, name) {
+    if (value === undefined) {
+        return undefined;
+    }
+
+    if (/^\d+$/.test(value)) {
+        return BigInt(value);
+    }
+
+    const ms = Date.parse(value);
+    if (Number.isNaN(ms)) {
+        throw new TypeError(`--${name}: cannot parse '${value}' as ISO 8601 or nanosecond epoch`);
+    }
+
+    return BigInt(ms) * 1_000_000n;
+}
+
+// The marker only fits the migration it was written for
+const markerConfig = {
+    sourceUrl: config.sourceUrl,
+    targetUrl: config.targetUrl,
+    from: config.from ?? null,
+    to: config.to ?? null,
+};
+
+function loadMarker() {
+    let raw;
+    try {
+        raw = readFileSync(config.markerFile, 'utf8');
+    } catch {
+        return {config: markerConfig, done: [], cursor: {}};
+    }
+
+    const marker = JSON.parse(raw);
+    if (JSON.stringify(marker.config) !== JSON.stringify(markerConfig)) {
+        throw new Error(`marker file ${config.markerFile} belongs to a different migration `
+            + `(${JSON.stringify(marker.config)}) — delete it, or pass the matching options to resume it`);
+    }
+
+    console.error(`resuming from ${config.markerFile}: ${marker.done.length} series already migrated`);
+    return marker;
+}
+
+function saveMarker(marker) {
+    writeFileSync(config.markerFile + '.tmp', JSON.stringify(marker));
+    renameSync(config.markerFile + '.tmp', config.markerFile);
+}
+
+async function main() {
+    const fromNs = parseTime(config.from, 'from');
+    const toNs = parseTime(config.to, 'to');
+    const startCursor = fromNs === undefined ? '0' : (fromNs - 1n).toString(); // Time > cursor ⇔ time >= from
+    const toCondition = toNs === undefined ? '' : ` AND time < ${toNs}`;
+
+    const interactive = process.stderr.isTTY;
+
+    console.error(`source: ${redactUrl(config.sourceUrl)}`);
+    console.error(`target: ${redactUrl(config.targetUrl)}`);
+
+    const [sourcePing, targetPing] = await Promise.all([source.ping(10_000), target.ping(10_000)]);
+    if (!sourcePing.some(host => host.online)) {
+        throw new Error(`cannot reach the source InfluxDB at ${redactUrl(config.sourceUrl)}`);
+    }
+
+    if (!targetPing.some(host => host.online)) {
+        throw new Error(`cannot reach the target InfluxDB at ${redactUrl(config.targetUrl)}`);
+    }
+
+    const marker = loadMarker();
+    const done = new Set(marker.done);
+
+    // Make sure the target database exists (CREATE DATABASE is idempotent)
+    await target.createDatabase(decodeURIComponent(new URL(config.targetUrl).pathname.slice(1)));
+
+    const tagKeysResult = await source.query('SHOW TAG KEYS');
+    const tagKeysByMeasurement = new Map();
+    for (const group of tagKeysResult.groups()) {
+        tagKeysByMeasurement.set(group.name, group.rows.map(row => row.tagKey));
+    }
+
+    const measurements = await source.getMeasurements();
+    console.error(`counting points in ${measurements.length} measurements …`);
+
+    let countBar = null;
+    if (interactive) {
+        countBar = new cliProgress.SingleBar({
+            stream: process.stderr,
+            format: ' {bar} {percentage}% | counting measurement {value}/{total}',
+        }, cliProgress.Presets.shades_classic);
+        countBar.start(measurements.length, 0);
+    }
+
+    const work = [];
+    let total = 0;
+    let lastCountLog = Date.now();
+
+    try {
+        for (const [index, measurement] of measurements.entries()) {
+            // One aggregation per measurement yields each of its series
+            // (exact tag set) together with its point count.
+            // payload__type exists on every point written by any version of this tool.
+            const countsResult = await source.query(
+                `SELECT count("payload__type") FROM ${quoteId(measurement)} WHERE time > ${startCursor}${toCondition} GROUP BY *`,
+            );
+
+            for (const group of countsResult.groups()) {
+                // GROUP BY * reports absent tags as empty strings — drop those
+                const tags = {};
+                for (const [k, v] of Object.entries(group.tags)) {
+                    if (v !== '') {
+                        tags[k] = v;
+                    }
+                }
+
+                const key = JSON.stringify([measurement, Object.entries(tags).sort(([a], [b]) => a.localeCompare(b))]);
+                if (done.has(key)) {
+                    continue;
+                }
+
+                const tagKeys = tagKeysByMeasurement.get(measurement) ?? [];
+
+                // Pin exactly this series: every tag key of the measurement must match,
+                // absent tags match the empty string
+                const pin = tagKeys.map(k => `${quoteId(k)} = ${quoteString(tags[k] ?? '')} AND `).join('');
+
+                const cursor = marker.cursor[key] ?? startCursor;
+                let count = group.rows[0]?.count ?? 0;
+                if (marker.cursor[key] !== undefined) {
+                    // Recount just the interrupted series so the total stays exact on resume
+                    const countResult = await source.query(
+                        `SELECT count("payload__type") FROM ${quoteId(measurement)} WHERE ${pin}time > ${cursor}${toCondition}`,
+                    );
+                    count = countResult[0]?.count ?? 0;
+                }
+
+                if (count === 0) {
+                    continue;
+                }
+
+                // Transform the tag set once per series
+                const outTags = {};
+                const seriesFields = {};
+                for (const [k, v] of Object.entries(tags)) {
+                    if (RENAME_TAGS.has(k)) {
+                        outTags[RENAME_TAGS.get(k)] = v;
+                    } else if (KEEP_TAGS.has(k)) {
+                        outTags[k] = v;
+                    } else {
+                        // v1: a former MQTT user property stored as tag
+                        Object.assign(seriesFields, processKeyValue(v, 'userproperty.' + k));
+                    }
+                }
+
+                work.push({
+                    measurement,
+                    key,
+                    tagKeySet: new Set(tagKeys),
+                    pin,
+                    cursor,
+                    count,
+                    outTags,
+                    seriesFields,
+                });
+                total += count;
+            }
+
+            countBar?.increment();
+            if (!interactive && Date.now() - lastCountLog > 10_000) {
+                console.error(`counting: ${index + 1}/${measurements.length} measurements`);
+                lastCountLog = Date.now();
+            }
+        }
+    } finally {
+        countBar?.stop();
+    }
+
+    console.error(`${total} points in ${work.length} series to migrate`);
+
+    let bar = null;
+    if (interactive) {
+        bar = new cliProgress.SingleBar({
+            stream: process.stderr,
+            format: ' {bar} {percentage}% | {value}/{total} points | {measurement}',
+        }, cliProgress.Presets.shades_classic);
+        bar.start(total, 0, {measurement: ''});
+    }
+
+    let migrated = 0;
+    let measurementPoints = 0;
+    let lastLog = Date.now();
+
+    try {
+        for (const [index, item] of work.entries()) {
+            let cursor = item.cursor;
+
+            // Page through the series by time; timestamps are unique within one series
+            for (;;) {
+                const rows = await source.query(
+                    `SELECT * FROM ${quoteId(item.measurement)} WHERE ${item.pin}time > ${cursor}${toCondition} `
+                    + `ORDER BY time ASC LIMIT ${config.chunkSize}`,
+                );
+                if (rows.length === 0) {
+                    break;
+                }
+
+                const points = rows.map(row => {
+                    const fields = {...item.seriesFields};
+                    for (const [k, v] of Object.entries(row)) {
+                        if (k === 'time' || item.tagKeySet.has(k) || v === null || v === undefined) {
+                            continue;
+                        }
+
+                        if (k.startsWith('userproperty.') && !k.includes('__') && typeof v === 'string') {
+                            // v2: plain string user property field
+                            Object.assign(fields, processKeyValue(v, k));
+                        } else {
+                            fields[k] = v;
+                        }
+                    }
+
+                    return {
+                        measurement: item.measurement,
+                        tags: item.outTags,
+                        fields,
+                        timestamp: row.time,
+                    };
+                });
+
+                await target.writePoints(points, {precision: 'n'});
+                migrated += rows.length;
+                measurementPoints += rows.length;
+                bar?.increment(rows.length, {measurement: item.measurement});
+
+                if (!interactive && Date.now() - lastLog > 10_000) {
+                    console.error(`progress: ${migrated}/${total} points`);
+                    lastLog = Date.now();
+                }
+
+                // Checkpoint after every written chunk. A crash between write and
+                // checkpoint only re-writes one chunk onto identical points.
+                cursor = rows.at(-1).time.getNanoTime();
+                marker.cursor[item.key] = cursor;
+                saveMarker(marker);
+
+                if (rows.length < config.chunkSize) {
+                    break;
+                }
+            }
+
+            marker.done.push(item.key);
+            delete marker.cursor[item.key];
+            saveMarker(marker);
+
+            if (!interactive && (index === work.length - 1 || work[index + 1].measurement !== item.measurement)) {
+                console.error(`${item.measurement}: ${measurementPoints} points`);
+                measurementPoints = 0;
+            }
+        }
+    } finally {
+        bar?.stop();
+    }
+
+    try {
+        unlinkSync(config.markerFile);
+    } catch {
+        // No marker was written (nothing to migrate)
+    }
+
+    console.error(`done: migrated ${migrated} of ${total} points from ${redactUrl(config.sourceUrl)} to ${redactUrl(config.targetUrl)}`);
+}
+
+try {
+    await main();
+} catch (error) {
+    console.error('migration failed:', error.message);
+    console.error(`fix the problem and re-run with the same options to resume from ${config.markerFile}`);
+    process.exitCode = 1;
+}
