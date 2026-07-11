@@ -1,9 +1,17 @@
 #!/usr/bin/env node
 
-const pkg = require('./package.json'); // eslint-disable-line import/order
-const process = require('node:process');
-const log = require('yalm');
-const config = require('yargs')
+import {readFileSync} from 'node:fs';
+import process from 'node:process';
+import log from 'yalm';
+import yargs from 'yargs';
+import {hideBin} from 'yargs/helpers';
+import mqtt from 'mqtt';
+import Influx from 'influx';
+import processMessage from './lib/process-message.js';
+
+const pkg = JSON.parse(readFileSync(new URL('package.json', import.meta.url), 'utf8'));
+
+const config = yargs(hideBin(process.argv))
     .env(pkg.name.replace(/[^a-zA-Z\d]/, '').toUpperCase())
     .usage(pkg.name + ' ' + pkg.version + '\n' + pkg.description + '\n\nUsage: $0 [options]')
     .describe('mqtt-prefix', 'prefix for every MQTT message that this tool publishes (currently only one online/offline message for debugging')
@@ -33,9 +41,6 @@ const config = require('yargs')
     .version()
     .help('help')
     .argv;
-const mqtt = require('mqtt');
-const Influx = require('influx');
-const processMessage = require('./lib/process-message.js');
 
 log.setLevel(config.verbosity);
 log.info(pkg.name + ' ' + pkg.version + ' starting');

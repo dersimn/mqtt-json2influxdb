@@ -3,9 +3,9 @@
 /* eslint mocha/no-mocha-arrows: "error" */
 /* eslint quote-props: ["error", "consistent"] */
 
-const {Buffer} = require('node:buffer');
-const chai = require('chai');
-const processMessage = require('../lib/process-message.js');
+import {Buffer} from 'node:buffer';
+import * as chai from 'chai';
+import processMessage from '../lib/process-message.js';
 
 const should = chai.should();
 const expect = chai.expect;
