@@ -1,0 +1,13 @@
+apiVersion: 1
+
+datasources:
+  - name: InfluxDB
+    type: influxdb
+    access: proxy
+    url: http://host.docker.internal:8086
+    database: mqtt
+    isDefault: true
+    editable: true
+    jsonData:
+      dbName: mqtt
+      httpMode: GET
