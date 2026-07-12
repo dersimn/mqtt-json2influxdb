@@ -46,6 +46,7 @@ const config = yargs(hideBin(process.argv))
     .describe('target-url', 'url of the new (v3 schema) database, created if missing')
     .describe('keep-tag', 'tag key that must stay an InfluxDB tag; repeat for every key you ever passed via --static-tag').array('keep-tag')
     .describe('chunk-size', 'points per read/write batch')
+    .describe('chunk-cells', 'cap on rows × columns per read; keeps responses small for measurements with very many field keys (e.g. zigbee2mqtt bridge topics)')
     .describe('from', 'only migrate points with time >= this (ISO 8601 or nanosecond epoch)').string('from')
     .describe('to', 'only migrate points with time < this (ISO 8601 or nanosecond epoch)').string('to')
     .describe('marker-file', 'checkpoint file used to resume an interrupted migration')
@@ -53,6 +54,7 @@ const config = yargs(hideBin(process.argv))
     .default({
         'keep-tag': [],
         'chunk-size': 5000,
+        'chunk-cells': 2_000_000,
         'marker-file': 'migrate-database.marker.json',
         'request-timeout': 600_000,
     })
@@ -212,6 +214,15 @@ async function main() {
         tagKeysByMeasurement.set(group.name, group.rows.map(row => row.tagKey));
     }
 
+    // SELECT * returns every field key the measurement has ever seen, so wide
+    // measurements (flattened zigbee2mqtt bridge topics reach tens of thousands
+    // of field keys) need far fewer rows per read to keep responses manageable
+    const fieldCountResult = await source.query('SHOW FIELD KEYS');
+    const fieldCountByMeasurement = new Map();
+    for (const group of fieldCountResult.groups()) {
+        fieldCountByMeasurement.set(group.name, group.rows.length);
+    }
+
     const measurements = await source.getMeasurements();
     console.error(`counting points in ${measurements.length} measurements …`);
 
@@ -285,6 +296,7 @@ async function main() {
                     }
                 }
 
+                const columns = (fieldCountByMeasurement.get(measurement) ?? 0) + tagKeys.length + 1;
                 work.push({
                     measurement,
                     // The influx client escapes tags and fields on write, but not
@@ -295,6 +307,7 @@ async function main() {
                     pin,
                     cursor,
                     count,
+                    chunkSize: Math.max(1, Math.min(config.chunkSize, Math.floor(config.chunkCells / columns))),
                     outTags,
                     seriesFields,
                 });
@@ -312,6 +325,11 @@ async function main() {
     }
 
     console.error(`${total} points in ${work.length} series to migrate`);
+
+    const reduced = new Set(work.filter(item => item.chunkSize < config.chunkSize).map(item => item.measurement));
+    if (reduced.size > 0) {
+        console.error(`reading ${reduced.size} measurement(s) with many field keys in smaller chunks (e.g. '${[...reduced][0]}')`);
+    }
 
     let bar = null;
     if (interactive) {
@@ -334,7 +352,7 @@ async function main() {
             for (;;) {
                 const rows = await source.query(
                     `SELECT * FROM ${quoteId(item.measurement)} WHERE ${item.pin}time > ${cursor}${toCondition} `
-                    + `ORDER BY time ASC LIMIT ${config.chunkSize}`,
+                    + `ORDER BY time ASC LIMIT ${item.chunkSize}`,
                 );
                 if (rows.length === 0) {
                     break;
@@ -379,7 +397,7 @@ async function main() {
                 marker.cursor[item.key] = cursor;
                 saveMarker(marker);
 
-                if (rows.length < config.chunkSize) {
+                if (rows.length < item.chunkSize) {
                     break;
                 }
             }
@@ -405,6 +423,14 @@ async function main() {
 
     console.error(`done: migrated ${migrated} of ${total} points from ${redactUrl(config.sourceUrl)} to ${redactUrl(config.targetUrl)}`);
 }
+
+// Errors thrown from stream event handlers (deep inside the influx client)
+// bypass the try/catch below — still leave a resume hint instead of a bare stack
+process.on('uncaughtException', error => {
+    console.error('migration failed:', error.message);
+    console.error(`fix the problem and re-run with the same options to resume from ${config.markerFile}`);
+    process.exit(1);
+});
 
 try {
     await main();
