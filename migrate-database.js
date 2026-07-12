@@ -159,6 +159,7 @@ function saveMarker(marker) {
     renameSync(config.markerFile + '.tmp', config.markerFile);
 }
 
+// eslint-disable-next-line complexity
 async function main() {
     const fromNs = parseTime(config.from, 'from');
     const toNs = parseTime(config.to, 'to');
