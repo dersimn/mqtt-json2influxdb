@@ -287,6 +287,9 @@ async function main() {
 
                 work.push({
                     measurement,
+                    // The influx client escapes tags and fields on write, but not
+                    // the measurement — same reason index.js escapes the topic
+                    escapedMeasurement: Influx.escape.measurement(measurement),
                     key,
                     tagKeySet: new Set(tagKeys),
                     pin,
@@ -353,7 +356,7 @@ async function main() {
                     }
 
                     return {
-                        measurement: item.measurement,
+                        measurement: item.escapedMeasurement,
                         tags: item.outTags,
                         fields,
                         timestamp: row.time,
