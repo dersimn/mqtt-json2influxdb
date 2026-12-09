@@ -117,7 +117,7 @@ jobs:
           - flavor: alpine
             default-flavor: true
             dockerfile: ./Dockerfile-alpine
-            build-platforms: linux/amd64,linux/arm64/v8,linux/s390x
+            build-platforms: linux/amd64,linux/arm64/v8
           - flavor: debian
             dockerfile: ./Dockerfile-debian
             build-platforms: linux/amd64,linux/arm64/v8,linux/ppc64le
