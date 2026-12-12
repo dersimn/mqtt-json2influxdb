@@ -32,42 +32,24 @@ jobs:
       major: ${{steps.getdata.outputs.major-tag || 'false'}}
       minor: ${{steps.getdata.outputs.minor-tag || 'false'}}
     steps:
+      - name: Install semver
+        if: ${{ github.ref_type == 'tag' }}
+        run: npm install --no-save --no-package-lock semver@7
+
       - name: Get Git tags and determine values
         id: getdata
-        uses: satackey/action-js-inline@v0.0.2
+        uses: actions/github-script@v9
         if: ${{ github.ref_type == 'tag' }}
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
         with:
-          required-packages: semver
           script: |
             const semver = require('semver');
-            const github = require('@actions/github');
-            const core = require('@actions/core');
-            
-            const octokit = github.getOctokit(process.env.GITHUB_TOKEN);
 
             core.startGroup('Get all GitHub tags');
-            const tags = [];
-            async function *listAllTags() {
-              let i = 1;
-              let tags_page;
-              do {
-                core.debug(`Loop: ${i}`);
-                const response = await octokit.rest.repos.listTags({
-                  owner: github.context.repo.owner,
-                  repo: github.context.repo.repo,
-                  per_page: 100,
-                  page: i++
-                });
-                tags_page = response.data.map(t => t.name);
-                core.debug(`Snippet: ${JSON.stringify(tags_page)}`);
-                yield tags_page;
-              } while (tags_page.length);
-            }
-            for await (const snippet of listAllTags()) {
-              tags.push(...snippet);
-            }
+            const tags = (await github.paginate(github.rest.repos.listTags, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 100,
+            })).map(t => t.name);
             core.info(`Tags: ${JSON.stringify(tags)}`);
             core.endGroup();
 
@@ -77,7 +59,7 @@ jobs:
                                  .filter(v => semver.major(v) != 0);
             core.info(`Valid SemVer versions: ${JSON.stringify(versions)}`);
 
-            const version = '${{ github.ref_name }}';  // TODO: find a more elegant solution to this problem
+            const version = context.ref.replace(/^refs\/tags\//, '');
             core.info(`Our version: ${version}`);
 
             core.endGroup();
