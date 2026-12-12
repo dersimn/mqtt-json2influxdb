@@ -1,0 +1,111 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Overview
+
+A bridge that subscribes to MQTT and writes every message into InfluxDB as a
+point, using the InfluxQL / v1 line protocol. Topics become measurements,
+payloads become fields. An InfluxDB 2.x server works through its v1
+compatibility API.
+
+## Commands
+
+    npm test          # xo + mocha + coverage (the full check)
+    npm run test-only # mocha + coverage, skip linting
+    npm run lint      # xo
+    npm run lint-fix  # xo --fix
+    npm run coverage  # re-print the coverage report
+
+There is no mocha config; it picks up `test/*.js` by default. Tests are
+generated in loops from table literals, so single cases are selected by name
+rather than by file:
+
+    npx mocha --grep "user propert"
+
+`npm test` passing with ~15 xo warnings is the normal, expected state. Several
+rules (`camelcase`, `capitalized-comments`, `unicorn/prevent-abbreviations`) are
+deliberately downgraded to warnings in the `xo` block of package.json because
+the field-naming scheme below violates them on purpose. Do not "fix" them.
+`testing/` and `contrib/` are scratch directories excluded from linting.
+
+See the Testing section of README.md for the docker one-liners that bring up
+Mosquitto, InfluxDB v1/v2, Grafana and a simulation-data generator.
+
+## Architecture
+
+- `index.js` — CLI and config (yargs), MQTT client, and the write loop. Points
+  are pushed into an in-memory buffer and flushed to InfluxDB either when
+  `--chunk-size` is reached or every `--max-interval` seconds, whichever comes
+  first. SIGINT/SIGTERM flush the remaining buffer before exit.
+- `lib/process-message.js` — the core: turns an MQTT packet into an InfluxDB
+  point (measurement, tags, fields). This is what the test suite exercises.
+- `lib/process-key-value.js` — takes one value and emits the type-suffixed
+  field set for it. Shared with `migrate-database.js`, so the migration casts
+  old values exactly the way the live bridge does.
+- `migrate-database.js` — standalone one-off tool, streams an old database into
+  a new one rewriting it to the current schema. It lives in the repo root (not
+  `contrib/`) on purpose, so that `.dockerignore` ships it in the image and it
+  can be run with `--entrypoint node`. See the Migration section of README.md.
+
+Config is also settable by environment variable, prefix `MQTTJSON2INFLUXDB_`
+(derived from the package name in `index.js`).
+
+## Schema rules
+
+InfluxDB cannot change the type of an existing field key, so the type is
+encoded in the key itself: `payload__type`, `payload__string`,
+`payload__number`, `payload__boolean`, nested as `payload.foo.bar__*`, and MQTT
+v5 user properties as `userproperty.<key>__*`. README.md has the full
+conversion table; read it before touching the field layout, and keep the
+`test/` tables in sync.
+
+Two invariants worth knowing:
+
+- Every point ever written by any version carries `payload__type`. Both the
+  migration script's counting and any "count all points" query rely on it.
+- Measurement names must be passed through `Influx.escape.measurement()` before
+  writing. The influx client escapes tag and field keys/values but *not* the
+  measurement, so topics containing spaces or commas (homebridge-style names)
+  otherwise produce invalid line protocol and InfluxDB rejects the whole batch.
+
+## ESM and tooling constraints
+
+The package is `"type": "module"`, which forced a few non-obvious choices:
+
+- Coverage uses `c8`, not `nyc`. nyc instruments through CJS `require` hooks and
+  silently reports 0% for ESM.
+- `overrides.c8.yargs` pins yargs 18 for c8, because c8's own yargs 17 fails
+  with "require is not defined in ES module scope" on current Node.
+- chai 5 is ESM-only with named exports: `import * as chai from 'chai'`.
+- yargs has no CJS singleton here; entry points use
+  `yargs(hideBin(process.argv))`.
+- `package.json` is read with `readFileSync(new URL(...))` rather than a JSON
+  import, because xo 0.60 cannot parse import attributes yet.
+
+## Release and CI
+
+The semantic-release workflow runs on pushes to most branches, but the `release`
+config sets no `branches`, so with the defaults only the default branch actually
+cuts a release. Whether it cuts one is decided by the commit message prefix:
+`fix:` and `feat:` do, `ci:` and `docs:` do not. The package is `private: true`,
+so nothing is published to npm.
+
+Docker images are built by `.github/workflows/docker-semver-tags-multiple-flavors.yaml`
+on `v*.*.*` tags, in two flavors (alpine is the default flavor, plus debian).
+The `tags` job decides whether this tag is the newest and therefore whether the
+floating `latest`, `<major>` and `<major>.<minor>` Docker tags may move — that
+is why it exists and why `docker/metadata-action` alone is not enough.
+
+Two CI gotchas:
+
+- A tag build runs the workflow file *as it exists in the tagged commit*, and
+  re-running a failed run replays that same commit. A workflow fix therefore
+  only takes effect for a new tag, never for the tag that failed.
+- Pin anything a workflow installs. The `tags` job previously used an action
+  that installed `latest` of several unpinned packages and broke permanently
+  when one of them released a new major.
+
+Note that `semantic-release` does not commit the version bump, so the `version`
+in package.json stays `1.0.0` in git. `--version` and the startup log line
+report that, not the Docker tag.
