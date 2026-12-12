@@ -242,3 +242,45 @@ Expect this to take hours for a few hundred million points, with several minutes
 - `--from`, `--to` - migrate only a time range, e.g. `--from 2024-01-01T00:00:00Z`. Accepts ISO 8601 or a nanosecond epoch, `--from` is inclusive, `--to` is exclusive.
 - `--chunk-size`, `--chunk-cells` - read/write batch size. `--chunk-cells` additionally caps rows × columns per read, because `SELECT *` returns every field key a measurement has ever seen: topics that flatten into thousands of fields (`zigbee/bridge/devices` and the like) would otherwise produce responses too large for Node to buffer. Lower it if you still hit `RangeError: Invalid string length`.
 - `--request-timeout` - raise it if a single query against a very large measurement times out.
+- `--source-schema` - which tool wrote the source database: `mqtt-json2influxdb`
+  (the default, this tool's own v1.x/v2.x data) or `mqsh2influx`, see below.
+
+## Migrating from mqsh2influx
+
+Data written by the predecessor [mqsh2influx](https://github.com/dersimn/mqsh2influx)
+is migrated by the same script, by adding `--source-schema mqsh2influx`:
+
+    docker run --rm -it \
+        -v "$(pwd)/migrate-influx":/state \
+        --add-host=host.docker.internal:host-gateway \
+        --entrypoint node \
+        dersimn/mqtt-json2influxdb:3-alpine migrate-database.js \
+            --source-schema mqsh2influx \
+            --source-url http://migrate:migratepassword@host.docker.internal:8086/mqsh \
+            --target-url http://migrate:migratepassword@host.docker.internal:8086/mydatabasename \
+            --marker-file /state/marker-mqsh.json
+
+Measurement names need no change, because mqsh2influx also stored the raw topic,
+so its points land in the same measurements as the current data. The rest is a
+rename:
+
+|                     | mqsh2influx             | v3                    |
+| ------------------- | ----------------------- | --------------------- |
+| Retain flag         | tag `retain`            | tag `mqtt.retain`     |
+| Payload type marker | field `__payload__type` | field `payload__type` |
+| Raw payload         | `val__*`                | `payload__*`          |
+| Object or array     | `<key>__*`              | `payload.<key>__*`    |
+
+Note that `val__*` was written both for a raw payload and for the `val` key of a
+JSON object - `__payload__type` is what tells the two apart. The debug tag
+`valid_timestamp` is carried over unchanged; `ts` and `lc` were already dropped
+when the data was written.
+
+One detail cannot be recovered: mqsh2influx derived the payload type from
+JavaScript's `typeof`, so an unquoted string is indistinguishable from a JSON
+string and keeps `payload__type = "string"` where v3 would write `"raw-string"`.
+The values themselves (`payload__string`, `payload__number`, `payload__boolean`)
+come out identical to what the current version writes for the same message.
+
+`--keep-tag` has no effect for this schema, since mqsh2influx had no
+`--static-tag` and never stored MQTT user properties.

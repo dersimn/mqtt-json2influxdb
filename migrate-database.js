@@ -1,14 +1,26 @@
 #!/usr/bin/env node
 /* eslint-disable no-await-in-loop -- chunks are migrated strictly in sequence */
-// Migrates data written by mqtt-json2influxdb v1.x/v2.x to the v3 schema,
-// streaming directly from the old InfluxDB database into a new one — no
+// Migrates data written by an older version of this tool, or by its
+// predecessor dersimn/mqsh2influx, to the current (v3) schema — streaming
+// directly from the old InfluxDB database into a new one, with no
 // intermediate line-protocol files.
 //
+// --source-schema mqtt-json2influxdb (the default), this tool's own v1.x/v2.x:
 //   v1: tag $RETAIN            → tag mqtt.retain
 //       tag $BROKER_URL        → tag mqtt.url
 //       user properties (tags) → typed fields userproperty.<key>__type/__string/…
 //   v2: field userproperty.<key> (plain string) → same typed fields
 //   v3: points pass through unchanged (safe to re-run)
+//
+// --source-schema mqsh2influx:
+//   tag retain            → tag mqtt.retain
+//   field __payload__type → field payload__type
+//   raw payload:    val__*   → payload__*
+//   object or array: <key>__* → payload.<key>__*
+//   Measurement names need no change, mqsh2influx also stored the raw topic.
+//   `valid_timestamp` is carried over as a tag. A raw string cannot be told
+//   from a JSON string in that data, so payload__type stays 'string' where
+//   v3 would write 'raw-string'.
 //
 // Usage:
 //   node migrate-database.js \
@@ -40,11 +52,14 @@ import yargs from 'yargs';
 import {hideBin} from 'yargs/helpers';
 import processKeyValue from './lib/process-key-value.js';
 
+const SOURCE_SCHEMAS = ['mqtt-json2influxdb', 'mqsh2influx'];
+
 const config = yargs(hideBin(process.argv))
     .usage('Usage: $0 --source-url <url> --target-url <url> [options]')
-    .describe('source-url', 'url of the old (v1/v2 schema) database, e.g. http://host:8086/mqtt')
+    .describe('source-url', 'url of the old database to read from, e.g. http://host:8086/mqtt')
     .describe('target-url', 'url of the new (v3 schema) database, created if missing')
-    .describe('keep-tag', 'tag key that must stay an InfluxDB tag; repeat for every key you ever passed via --static-tag').array('keep-tag')
+    .describe('source-schema', 'tool that wrote the source database').choices('source-schema', SOURCE_SCHEMAS)
+    .describe('keep-tag', 'tag key that must stay an InfluxDB tag; repeat for every key you ever passed via --static-tag (mqtt-json2influxdb schema only)').array('keep-tag')
     .describe('chunk-size', 'points per read/write batch')
     .describe('chunk-cells', 'cap on rows × columns per read; keeps responses small for measurements with very many field keys (e.g. zigbee2mqtt bridge topics)')
     .describe('from', 'only migrate points with time >= this (ISO 8601 or nanosecond epoch)').string('from')
@@ -52,6 +67,7 @@ const config = yargs(hideBin(process.argv))
     .describe('marker-file', 'checkpoint file used to resume an interrupted migration')
     .describe('request-timeout', 'HTTP timeout in milliseconds for single InfluxDB requests')
     .default({
+        'source-schema': 'mqtt-json2influxdb',
         'keep-tag': [],
         'chunk-size': 5000,
         'chunk-cells': 2_000_000,
@@ -68,6 +84,116 @@ const RENAME_TAGS = new Map([
     ['$BROKER_URL', 'mqtt.url'],
 ]);
 const KEEP_TAGS = new Set(['mqtt.retain', 'mqtt.qos', 'mqtt.dup', 'mqtt.url', ...config.keepTag]);
+
+// mqsh2influx put `typeof message` in __payload__type for anything that was
+// not an object or array, plus 'null' and 'empty'
+const MQSH_SCALAR_TYPES = new Set(['number', 'string', 'boolean', 'null', 'empty']);
+
+// One entry per --source-schema. `markerField` is a field every point of that
+// schema carries, used to count points; the two transforms turn one source
+// series into the tags and fields of a v3 point.
+const SCHEMAS = {
+    'mqtt-json2influxdb': {
+        markerField: 'payload__type',
+
+        transformTags(tags) {
+            const outTags = {};
+            const seriesFields = {};
+            for (const [k, v] of Object.entries(tags)) {
+                if (RENAME_TAGS.has(k)) {
+                    outTags[RENAME_TAGS.get(k)] = v;
+                } else if (KEEP_TAGS.has(k)) {
+                    outTags[k] = v;
+                } else {
+                    // v1: a former MQTT user property stored as tag
+                    Object.assign(seriesFields, processKeyValue(v, 'userproperty.' + k));
+                }
+            }
+
+            return {outTags, seriesFields};
+        },
+
+        transformFields(row, tagKeySet) {
+            const fields = {};
+            for (const [k, v] of Object.entries(row)) {
+                if (k === 'time' || tagKeySet.has(k) || v === null || v === undefined) {
+                    continue;
+                }
+
+                if (k.startsWith('userproperty.') && !k.includes('__') && typeof v === 'string') {
+                    // v2: plain string user property field
+                    Object.assign(fields, processKeyValue(v, k));
+                } else {
+                    fields[k] = v;
+                }
+            }
+
+            return fields;
+        },
+    },
+
+    mqsh2influx: {
+        markerField: '__payload__type',
+
+        transformTags(tags) {
+            // mqsh2influx only ever wrote `retain` and the debug tag
+            // `valid_timestamp`, and had no --static-tag; anything unexpected
+            // is carried over untouched rather than turned into a field
+            const outTags = {};
+            for (const [k, v] of Object.entries(tags)) {
+                outTags[k === 'retain' ? 'mqtt.retain' : k] = v;
+            }
+
+            return {outTags, seriesFields: {}};
+        },
+
+        transformFields(row, tagKeySet) {
+            const raw = {};
+            for (const [k, v] of Object.entries(row)) {
+                if (k === 'time' || tagKeySet.has(k) || v === null || v === undefined) {
+                    continue;
+                }
+
+                raw[k] = v;
+            }
+
+            // `val__*` is written both for a raw payload and for the `val` key
+            // of an object, so only __payload__type tells the two apart
+            const payloadType = raw.__payload__type;
+            delete raw.__payload__type;
+            const scalar = MQSH_SCALAR_TYPES.has(payloadType);
+
+            const fields = {};
+            for (const [k, v] of Object.entries(raw)) {
+                const index = k.lastIndexOf('__');
+                if (index < 1) {
+                    fields[k] = v; // Not a type-suffixed key, keep it as it is
+                    continue;
+                }
+
+                const base = k.slice(0, index);
+                const suffix = k.slice(index);
+                if (scalar && base === 'val') {
+                    // __payload__type is authoritative: for a zero-byte payload
+                    // val__type says 'null' while __payload__type says 'empty'
+                    if (suffix !== '__type') {
+                        fields['payload' + suffix] = v;
+                    }
+                } else {
+                    fields['payload.' + base + suffix] = v;
+                }
+            }
+
+            if (payloadType !== undefined) {
+                fields.payload__type = payloadType;
+            }
+
+            return fields;
+        },
+    },
+};
+
+const schema = SCHEMAS[config.sourceSchema];
 
 // The DSN-string constructor cannot carry pool options, so parse the url ourselves
 function influxFromUrl(value, requestTimeout) {
@@ -130,6 +256,7 @@ function parseTime(value, name) {
 
 // The marker only fits the migration it was written for
 const markerConfig = {
+    sourceSchema: config.sourceSchema,
     sourceUrl: config.sourceUrl,
     targetUrl: config.targetUrl,
     from: config.from ?? null,
@@ -244,9 +371,8 @@ async function main() {
         for (const [index, measurement] of measurements.entries()) {
             // One aggregation per measurement yields each of its series
             // (exact tag set) together with its point count.
-            // payload__type exists on every point written by any version of this tool.
             const countsResult = await source.query(
-                `SELECT count("payload__type") FROM ${quoteId(measurement)} WHERE time > ${startCursor}${toCondition} GROUP BY *`,
+                `SELECT count(${quoteId(schema.markerField)}) FROM ${quoteId(measurement)} WHERE time > ${startCursor}${toCondition} GROUP BY *`,
             );
 
             for (const group of countsResult.groups()) {
@@ -274,7 +400,7 @@ async function main() {
                 if (marker.cursor[key] !== undefined) {
                     // Recount just the interrupted series so the total stays exact on resume
                     const countResult = await source.query(
-                        `SELECT count("payload__type") FROM ${quoteId(measurement)} WHERE ${pin}time > ${cursor}${toCondition}`,
+                        `SELECT count(${quoteId(schema.markerField)}) FROM ${quoteId(measurement)} WHERE ${pin}time > ${cursor}${toCondition}`,
                     );
                     count = countResult[0]?.count ?? 0;
                 }
@@ -284,18 +410,7 @@ async function main() {
                 }
 
                 // Transform the tag set once per series
-                const outTags = {};
-                const seriesFields = {};
-                for (const [k, v] of Object.entries(tags)) {
-                    if (RENAME_TAGS.has(k)) {
-                        outTags[RENAME_TAGS.get(k)] = v;
-                    } else if (KEEP_TAGS.has(k)) {
-                        outTags[k] = v;
-                    } else {
-                        // v1: a former MQTT user property stored as tag
-                        Object.assign(seriesFields, processKeyValue(v, 'userproperty.' + k));
-                    }
-                }
+                const {outTags, seriesFields} = schema.transformTags(tags);
 
                 const columns = (fieldCountByMeasurement.get(measurement) ?? 0) + tagKeys.length + 1;
                 work.push({
@@ -360,19 +475,10 @@ async function main() {
                 }
 
                 const points = rows.map(row => {
-                    const fields = {...item.seriesFields};
-                    for (const [k, v] of Object.entries(row)) {
-                        if (k === 'time' || item.tagKeySet.has(k) || v === null || v === undefined) {
-                            continue;
-                        }
-
-                        if (k.startsWith('userproperty.') && !k.includes('__') && typeof v === 'string') {
-                            // v2: plain string user property field
-                            Object.assign(fields, processKeyValue(v, k));
-                        } else {
-                            fields[k] = v;
-                        }
-                    }
+                    const fields = {
+                        ...item.seriesFields,
+                        ...schema.transformFields(row, item.tagKeySet),
+                    };
 
                     return {
                         measurement: item.escapedMeasurement,
