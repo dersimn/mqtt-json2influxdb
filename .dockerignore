@@ -2,6 +2,7 @@
 /test*
 /.nyc_output
 /contrib
+/docs
 /coverage
 /migrate-database.marker.json
 

@@ -52,11 +52,16 @@ Mosquitto, InfluxDB v1/v2, Grafana and a simulation-data generator.
   `markerField` for counting plus `transformTags`/`transformFields`, and
   optionally `skipSeries`; adding a layout means adding an entry, not branching
   inside the loops. See the Migration section of README.md, and
-  `contrib/mqtt2influx-migration-notes.md` for the older `mqtt2influx` layout,
+  `docs/features/mqtt2influx-migration.md` for the older `mqtt2influx` layout,
   which is deliberately not implemented yet.
 
 Config is also settable by environment variable, prefix `MQTTJSON2INFLUXDB_`
 (derived from the package name in `index.js`).
+
+Markdown lives in `docs/`, and `docs/features/` holds write-ups of ideas that
+are deliberately *not* implemented yet — read the relevant one before designing
+such a change, rather than re-deriving it. `contrib/` stays what it was: scratch
+files and the docker-compose helpers. Both are excluded from the Docker image.
 
 ## Schema rules
 
