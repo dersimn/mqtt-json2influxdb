@@ -1,29 +1,12 @@
-/* eslint-env mocha */
-/* eslint-disable prefer-arrow-callback, no-unused-vars */
-/* eslint mocha/no-mocha-arrows: "error" */
 /* eslint quote-props: ["error", "consistent"] */
 
 import {Buffer} from 'node:buffer';
-import * as chai from 'chai';
+import {describe, it} from 'node:test';
+import assert from 'node:assert/strict';
 import processMessage from '../lib/process-message.js';
 
-const should = chai.should();
-const expect = chai.expect;
-const assert = chai.assert;
-
-describe('Chai Sanity Test', function () {
-    describe('#indexOf()', function () {
-        it('should1 return -1 when the value is not present', function () {
-            should.equal([1, 2, 3].indexOf(4), -1);
-        });
-        it('should2 return -1 when the value is not present', function () {
-            [1, 2, 3].indexOf(4).should.equal(-1);
-        });
-    });
-});
-
-describe('Process Message', function () {
-    describe('Parse simple values', function () {
+describe('Process Message', () => {
+    describe('Parse simple values', () => {
         const tests = [
             // null
             {
@@ -156,17 +139,17 @@ describe('Process Message', function () {
         ];
 
         for (const test of tests) {
-            it(`parses ${String(test.in)} → ${JSON.stringify(test.expected)}`, function () {
+            it(`parses ${String(test.in)} → ${JSON.stringify(test.expected)}`, () => {
                 const point = processMessage('topic', {
                     payload: Buffer.from(String(test.in)),
                 }, 123);
 
-                expect(point.fields).to.deep.equal(test.expected);
+                assert.deepStrictEqual(point.fields, test.expected);
             });
         }
     });
 
-    describe('Parse objects/arrays', function () {
+    describe('Parse objects/arrays', () => {
         const tests = [
             // object
             {
@@ -268,17 +251,17 @@ describe('Process Message', function () {
         ];
 
         for (const test of tests) {
-            it(`parses ${JSON.stringify(test.in)} → ${JSON.stringify(test.expected)}`, function () {
+            it(`parses ${JSON.stringify(test.in)} → ${JSON.stringify(test.expected)}`, () => {
                 const point = processMessage('topic', {
                     payload: Buffer.from(JSON.stringify(test.in)),
                 }, 123);
 
-                expect(point.fields).to.deep.equal(test.expected);
+                assert.deepStrictEqual(point.fields, test.expected);
             });
         }
     });
 
-    describe('Parse MQTT v5 user properties', function () {
+    describe('Parse MQTT v5 user properties', () => {
         const tests = [
             // Plain string value
             {
@@ -370,7 +353,7 @@ describe('Process Message', function () {
         ];
 
         for (const test of tests) {
-            it(`parses ${test.name}`, function () {
+            it(`parses ${test.name}`, () => {
                 const point = processMessage('topic', {
                     payload: Buffer.from(''),
                     properties: {
@@ -378,11 +361,11 @@ describe('Process Message', function () {
                     },
                 }, 123);
 
-                expect(point.fields).to.deep.equal(test.expected);
+                assert.deepStrictEqual(point.fields, test.expected);
             });
         }
 
-        it('combines user properties with a JSON payload', function () {
+        it('combines user properties with a JSON payload', () => {
             const point = processMessage('topic', {
                 payload: Buffer.from(JSON.stringify({foo: 'bar'})),
                 properties: {
@@ -392,7 +375,7 @@ describe('Process Message', function () {
                 },
             }, 123);
 
-            expect(point.fields).to.deep.equal({
+            assert.deepStrictEqual(point.fields, {
                 'payload__type': 'object',
                 'payload.foo__type': 'string',
                 'payload.foo__string': 'bar',

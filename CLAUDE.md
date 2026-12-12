@@ -11,19 +11,19 @@ compatibility API.
 
 ## Commands
 
-    npm test          # xo + mocha + coverage (the full check)
-    npm run test-only # mocha + coverage, skip linting
+    npm test          # xo + the test suite (the full check)
+    npm run test-only # tests only, skip linting
     npm run lint      # xo
     npm run lint-fix  # xo --fix
-    npm run coverage  # re-print the coverage report
+    npm run coverage  # the test suite plus a coverage report
 
-There is no mocha config; it picks up `test/*.js` by default. Tests are
-generated in loops from table literals, so single cases are selected by name
-rather than by file:
+Tests run on the built-in `node:test` runner, which needs no config and picks up
+`test/*.test.js` by itself. Tests are generated in loops from table literals, so
+single cases are selected by name rather than by file:
 
-    npx mocha --grep "user propert"
+    node --test --test-name-pattern "user propert"
 
-`npm test` passing with ~15 xo warnings is the normal, expected state. Several
+`npm test` passing with ~17 xo warnings is the normal, expected state. Several
 rules (`camelcase`, `capitalized-comments`, `unicorn/prevent-abbreviations`) are
 deliberately downgraded to warnings in the `xo` block of package.json because
 the field-naming scheme below violates them on purpose. Do not "fix" them.
@@ -103,11 +103,13 @@ Three invariants worth knowing:
 
 The package is `"type": "module"`, which forced a few non-obvious choices:
 
-- Coverage uses `c8`, not `nyc`. nyc instruments through CJS `require` hooks and
-  silently reports 0% for ESM.
-- `overrides.c8.yargs` pins yargs 18 for c8, because c8's own yargs 17 fails
-  with "require is not defined in ES module scope" on current Node.
-- chai 5 is ESM-only with named exports: `import * as chai from 'chai'`.
+- Tests and coverage are the built-in `node:test` runner plus
+  `--experimental-test-coverage`, so there is no test framework in
+  devDependencies at all — `xo` is the only one left. Coverage is printed by the
+  run rather than written to a directory. Worth knowing if you are tempted to
+  reach for a framework again: `nyc` instruments through CJS `require` hooks and
+  silently reports 0% for ESM, which is what pushed this project to `c8`, and
+  c8 in turn needed a `yargs` override to run at all on current Node.
 - yargs has no CJS singleton here; entry points use
   `yargs(hideBin(process.argv))`.
 - `package.json` is read with `readFileSync(new URL(...))` rather than a JSON
