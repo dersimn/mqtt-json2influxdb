@@ -45,8 +45,10 @@ Mosquitto, InfluxDB v1/v2, Grafana and a simulation-data generator.
   old values exactly the way the live bridge does.
 - `migrate-database.js` — standalone one-off tool, streams an old database into
   a new one rewriting it to the current schema. It lives in the repo root (not
-  `contrib/`) on purpose, so that `.dockerignore` ships it in the image and it
-  can be run with `--entrypoint node`. `--source-schema` picks the source layout
+  `contrib/`) on purpose, so that the Dockerfiles can `COPY` it into the image
+  and it can be run with `--entrypoint node`. `.dockerignore` is an allowlist,
+  so a new runtime file has to be added there *and* to both Dockerfiles or it
+  will silently not ship. `--source-schema` picks the source layout
   out of the `SCHEMAS` table: `mqtt-json2influxdb` (default, this tool's own
   v1/v2 data) or `mqsh2influx` (the predecessor). Each entry supplies a
   `markerField` for counting plus `transformTags`/`transformFields`, and
@@ -62,7 +64,8 @@ Config is also settable by environment variable, prefix `MQTTJSON2INFLUXDB_`
 Markdown lives in `docs/`, and `docs/features/` holds write-ups of ideas that
 are deliberately *not* implemented yet — read the relevant one before designing
 such a change, rather than re-deriving it. `contrib/` stays what it was: scratch
-files and the docker-compose helpers. Both are excluded from the Docker image.
+files and the docker-compose helpers. Neither reaches the Docker image, because
+`.dockerignore` excludes everything that is not explicitly allowlisted.
 
 ## Schema rules
 

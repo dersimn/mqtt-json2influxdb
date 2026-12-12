@@ -1,8 +1,21 @@
-FROM node:lts-alpine
+FROM node:lts-alpine AS jsbuilder
 
-COPY . /app
 WORKDIR /app
 
-RUN npm install
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+
+# ---------------------------------------------------------
+
+FROM node:lts-alpine
+
+WORKDIR /app
+
+ENV NODE_ENV=production
+
+COPY --from=jsbuilder /app/node_modules ./node_modules
+# migrate-database.js is a one-off tool, run with --entrypoint node
+COPY package.json index.js migrate-database.js ./
+COPY lib ./lib
 
 ENTRYPOINT [ "node", "index.js" ]
