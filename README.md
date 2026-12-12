@@ -240,7 +240,13 @@ Expect this to take hours for a few hundred million points, with several minutes
 
 - `--keep-tag` - **required if you ever used `--static-tag`.** v1 stored MQTT user properties as tags, and they are indistinguishable from your own static tags. Pass every static tag key you used (`--keep-tag room --keep-tag host`), otherwise those tags get converted into `userproperty.*` fields.
 - `--from`, `--to` - migrate only a time range, e.g. `--from 2024-01-01T00:00:00Z`. Accepts ISO 8601 or a nanosecond epoch, `--from` is inclusive, `--to` is exclusive.
-- `--chunk-size`, `--chunk-cells` - read/write batch size. `--chunk-cells` additionally caps rows × columns per read, because `SELECT *` returns every field key a measurement has ever seen: topics that flatten into thousands of fields (`zigbee/bridge/devices` and the like) would otherwise produce responses too large for Node to buffer. Lower it if you still hit `RangeError: Invalid string length`.
+- `--chunk-size`, `--chunk-cells` - read/write batch size. `--chunk-cells` additionally caps rows × columns per read, because `SELECT *` returns every field key a measurement has ever seen: topics that flatten into thousands of fields (`zigbee/bridge/devices` and the like) would otherwise produce responses too large for Node to buffer. Lower it if you still hit `RangeError: Invalid string length`. The same cap also
+  limits how many rows go into one write, so lower it as well if the target
+  answers `Internal Server Error` and logs a `timeout`: InfluxDB has to index
+  every distinct field key, and a measurement with tens of thousands of them can
+  take longer than the server's write timeout. For the very widest measurements
+  a value low enough to write one row at a time is fine - the script always
+  keeps at least one.
 - `--request-timeout` - raise it if a single query against a very large measurement times out.
 - `--source-schema` - which tool wrote the source database: `mqtt-json2influxdb`
   (the default, this tool's own v1.x/v2.x data) or `mqsh2influx`, see below.
@@ -264,17 +270,47 @@ Measurement names need no change, because mqsh2influx also stored the raw topic,
 so its points land in the same measurements as the current data. The rest is a
 rename:
 
-|                     | mqsh2influx             | v3                    |
-| ------------------- | ----------------------- | --------------------- |
-| Retain flag         | tag `retain`            | tag `mqtt.retain`     |
-| Payload type marker | field `__payload__type` | field `payload__type` |
-| Raw payload         | `val__*`                | `payload__*`          |
-| Object or array     | `<key>__*`              | `payload.<key>__*`    |
+|                     | mqsh2influx                 | v3                    |
+| ------------------- | --------------------------- | --------------------- |
+| Payload type marker | field `__payload__type`     | field `payload__type` |
+| Raw payload         | `val__*`                    | `payload__*`          |
+| Object or array     | `<key>__*`                  | `payload.<key>__*`    |
+| Tags                | `retain`, `valid_timestamp` | dropped, see below    |
 
 Note that `val__*` was written both for a raw payload and for the `val` key of a
-JSON object - `__payload__type` is what tells the two apart. The debug tag
-`valid_timestamp` is carried over unchanged; `ts` and `lc` were already dropped
-when the data was written.
+JSON object - `__payload__type` is what tells the two apart. `ts` and `lc` were
+already dropped when the data was written.
+
+### The retain flag means something else
+
+mqsh2influx subscribed over MQTT 3.1.1, where a received message carries the
+retain flag only when the broker replays it from its retained store at subscribe
+time. So `retain=true` in the old data does **not** mean "the publisher wanted
+this value kept" - it means "this is a state dump the broker sent because
+mqsh2influx had just (re)connected". The current bridge subscribes with
+`rh: 2, nl: true, rap: true` over MQTT 5, so its `mqtt.retain` is the
+publisher's own flag, and those dumps never arrive in the first place.
+
+The two tags cannot be mapped onto each other, so the migration does not try:
+
+- Series with `retain=true` are **skipped entirely**. They duplicate the last
+  known value but are stamped with the reconnect time, and the current bridge
+  would never have recorded them. How many points this affects is printed when
+  the migration starts.
+- `mqtt.retain` is **not written** on migrated points. The publisher's flag was
+  never recorded in that data, and it cannot be inferred from the topic either -
+  in the v3 data even `*/status/*` topics are only about 76% `mqtt.retain=true`.
+- `valid_timestamp` is dropped as debug output.
+
+Migrated points therefore carry no tags at all and form their own series, rather
+than joining the current series for the same measurement. Queries that do not
+filter on tags - the usual case in Grafana - still see one continuous history per
+topic.
+
+String values are converted again rather than copied over, because the
+string -> boolean patterns were widened right after the fork from mqsh2influx:
+`okay`, `failed` and `close` now produce the `__boolean`/`__number` fields that
+the old data is missing.
 
 One detail cannot be recovered: mqsh2influx derived the payload type from
 JavaScript's `typeof`, so an unquoted string is indistinguishable from a JSON

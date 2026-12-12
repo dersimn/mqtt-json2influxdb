@@ -13,14 +13,18 @@
 //   v3: points pass through unchanged (safe to re-run)
 //
 // --source-schema mqsh2influx:
-//   tag retain            → tag mqtt.retain
 //   field __payload__type → field payload__type
 //   raw payload:    val__*   → payload__*
 //   object or array: <key>__* → payload.<key>__*
 //   Measurement names need no change, mqsh2influx also stored the raw topic.
-//   `valid_timestamp` is carried over as a tag. A raw string cannot be told
-//   from a JSON string in that data, so payload__type stays 'string' where
-//   v3 would write 'raw-string'.
+//   Both tags are dropped: `valid_timestamp` was debug output, and `retain`
+//   means "replayed from the broker's retained store at subscribe time", not
+//   the publisher's flag that v3 records — so those series are reconnect
+//   dumps and are skipped entirely. String values are converted
+//   again rather than copied, because the string → boolean patterns were
+//   widened right after the fork. A raw string cannot be told from a JSON
+//   string in that data, so payload__type stays 'string' where v3 writes
+//   'raw-string'.
 //
 // Usage:
 //   node migrate-database.js \
@@ -135,13 +139,27 @@ const SCHEMAS = {
     mqsh2influx: {
         markerField: '__payload__type',
 
+        // On MQTT 3.1.1 a received message carries retain=true only when the
+        // broker replays it from its retained store at subscribe time, so these
+        // series are reconnect dumps: duplicates of the last known value, stamped
+        // with the reconnect time. They are not what v3's mqtt.retain records
+        // (index.js subscribes with rh: 2, nl: true, rap: true, so it is the
+        // publisher's own flag and these dumps never arrive), hence dropped.
+        skipSeries: tags => tags.retain === 'true',
+        skipReason: 'broker retained-state dumps at reconnect, which the current bridge never receives',
+
         transformTags(tags) {
-            // mqsh2influx only ever wrote `retain` and the debug tag
-            // `valid_timestamp`, and had no --static-tag; anything unexpected
-            // is carried over untouched rather than turned into a field
+            // Neither tag has a v3 equivalent: `retain` means something else
+            // entirely (see skipSeries) and `valid_timestamp` was debug output,
+            // so both are dropped and source series differing only in them
+            // collapse into one. mqsh2influx had no --static-tag and stored no
+            // user properties, so anything unexpected is carried over untouched
+            // rather than turned into a field.
             const outTags = {};
             for (const [k, v] of Object.entries(tags)) {
-                outTags[k === 'retain' ? 'mqtt.retain' : k] = v;
+                if (k !== 'retain' && k !== 'valid_timestamp') {
+                    outTags[k] = v;
+                }
             }
 
             return {outTags, seriesFields: {}};
@@ -163,27 +181,45 @@ const SCHEMAS = {
             delete raw.__payload__type;
             const scalar = MQSH_SCALAR_TYPES.has(payloadType);
 
+            // Group the suffixes per value: val__type, val__string and
+            // val__number all describe the one value `val`
             const fields = {};
+            const values = new Map();
             for (const [k, v] of Object.entries(raw)) {
                 const index = k.lastIndexOf('__');
                 if (index < 1) {
-                    fields[k] = v; // Not a type-suffixed key, keep it as it is
+                    // No type suffix at all. A handful of keys in real data are
+                    // corrupted ('browser.version_<0x7f>string'), so keep the
+                    // value, but still namespace it: the target schema should
+                    // only ever carry payload* fields.
+                    fields['payload.' + k] = v;
                     continue;
                 }
 
                 const base = k.slice(0, index);
-                const suffix = k.slice(index);
-                if (scalar && base === 'val') {
-                    // __payload__type is authoritative: for a zero-byte payload
-                    // val__type says 'null' while __payload__type says 'empty'
-                    if (suffix !== '__type') {
-                        fields['payload' + suffix] = v;
-                    }
+                if (!values.has(base)) {
+                    values.set(base, {});
+                }
+
+                values.get(base)[k.slice(index)] = v;
+            }
+
+            for (const [base, suffixes] of values) {
+                const key = scalar && base === 'val' ? 'payload' : 'payload.' + base;
+                if (typeof suffixes.__string === 'string') {
+                    // The string → boolean patterns were widened right after the
+                    // fork from mqsh2influx ('okay', 'failed', 'close'), so derive
+                    // the fields from the value again rather than copying them
+                    Object.assign(fields, processKeyValue(suffixes.__string, key));
                 } else {
-                    fields['payload.' + base + suffix] = v;
+                    for (const [suffix, v] of Object.entries(suffixes)) {
+                        fields[key + suffix] = v;
+                    }
                 }
             }
 
+            // Authoritative, and set last: for a zero-byte payload val__type
+            // says 'null' while __payload__type says 'empty'
             if (payloadType !== undefined) {
                 fields.payload__type = payloadType;
             }
@@ -365,6 +401,8 @@ async function main() {
 
     const work = [];
     let total = 0;
+    let skippedSeries = 0;
+    let skippedPoints = 0;
     let lastCountLog = Date.now();
 
     try {
@@ -382,6 +420,12 @@ async function main() {
                     if (v !== '') {
                         tags[k] = v;
                     }
+                }
+
+                if (schema.skipSeries?.(tags)) {
+                    skippedSeries++;
+                    skippedPoints += group.rows[0]?.count ?? 0;
+                    continue;
                 }
 
                 const key = JSON.stringify([measurement, Object.entries(tags).sort(([a], [b]) => a.localeCompare(b))]);
@@ -441,6 +485,9 @@ async function main() {
     }
 
     console.error(`${total} points in ${work.length} series to migrate`);
+    if (skippedSeries > 0) {
+        console.error(`skipping ${skippedPoints} points in ${skippedSeries} series: ${schema.skipReason}`);
+    }
 
     const reduced = new Set(work.filter(item => item.chunkSize < config.chunkSize).map(item => item.measurement));
     if (reduced.size > 0) {

@@ -46,7 +46,14 @@ Mosquitto, InfluxDB v1/v2, Grafana and a simulation-data generator.
 - `migrate-database.js` — standalone one-off tool, streams an old database into
   a new one rewriting it to the current schema. It lives in the repo root (not
   `contrib/`) on purpose, so that `.dockerignore` ships it in the image and it
-  can be run with `--entrypoint node`. See the Migration section of README.md.
+  can be run with `--entrypoint node`. `--source-schema` picks the source layout
+  out of the `SCHEMAS` table: `mqtt-json2influxdb` (default, this tool's own
+  v1/v2 data) or `mqsh2influx` (the predecessor). Each entry supplies a
+  `markerField` for counting plus `transformTags`/`transformFields`, and
+  optionally `skipSeries`; adding a layout means adding an entry, not branching
+  inside the loops. See the Migration section of README.md, and
+  `contrib/mqtt2influx-migration-notes.md` for the older `mqtt2influx` layout,
+  which is deliberately not implemented yet.
 
 Config is also settable by environment variable, prefix `MQTTJSON2INFLUXDB_`
 (derived from the package name in `index.js`).
@@ -60,14 +67,28 @@ v5 user properties as `userproperty.<key>__*`. README.md has the full
 conversion table; read it before touching the field layout, and keep the
 `test/` tables in sync.
 
-Two invariants worth knowing:
+Three invariants worth knowing:
 
-- Every point ever written by any version carries `payload__type`. Both the
-  migration script's counting and any "count all points" query rely on it.
+- Every point ever written by any version of *this* tool carries
+  `payload__type`. Both the migration script's counting and any "count all
+  points" query rely on it. `mqsh2influx` data carries `__payload__type`
+  instead, which is why the counting query takes the name from the schema's
+  `markerField` rather than hardcoding it — point it at a field the source does
+  not have and every series counts zero, so nothing is migrated and nothing
+  errors.
 - Measurement names must be passed through `Influx.escape.measurement()` before
   writing. The influx client escapes tag and field keys/values but *not* the
   measurement, so topics containing spaces or commas (homebridge-style names)
   otherwise produce invalid line protocol and InfluxDB rejects the whole batch.
+- The `retain` tag in `mqsh2influx` data is **not** `mqtt.retain`. That data was
+  collected over MQTT 3.1.1, where retain=true on a *received* message means the
+  broker replayed it from its retained store at subscribe time — so those series
+  are reconnect dumps, not publisher intent. `index.js` subscribes with
+  `rh: 2, nl: true, rap: true` over MQTT 5, so its `mqtt.retain` is the
+  publisher's own flag and those dumps never arrive. The migration therefore
+  skips those series and writes no `mqtt.retain` at all for that schema. Do not
+  "fix" this by renaming the tag: it would put the migrated history in a
+  different series than the live data for the same topic.
 
 ## ESM and tooling constraints
 
