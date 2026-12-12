@@ -51,9 +51,10 @@ Mosquitto, InfluxDB v1/v2, Grafana and a simulation-data generator.
   v1/v2 data) or `mqsh2influx` (the predecessor). Each entry supplies a
   `markerField` for counting plus `transformTags`/`transformFields`, and
   optionally `skipSeries`; adding a layout means adding an entry, not branching
-  inside the loops. See the Migration section of README.md, and
-  `docs/features/mqtt2influx-migration.md` for the older `mqtt2influx` layout,
-  which is deliberately not implemented yet.
+  inside the loops. The user-facing guides are `docs/migration.md` (v1.x/v2.x)
+  and `docs/migration-mqsh2influx.md`; `docs/features/mqtt2influx-migration.md`
+  covers the older `mqtt2influx` layout, which is deliberately not implemented
+  yet.
 
 Config is also settable by environment variable, prefix `MQTTJSON2INFLUXDB_`
 (derived from the package name in `index.js`).
