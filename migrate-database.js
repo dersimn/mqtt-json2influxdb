@@ -22,9 +22,30 @@
 //   the publisher's flag that v3 records — so those series are reconnect
 //   dumps and are skipped entirely. String values are converted
 //   again rather than copied, because the string → boolean patterns were
-//   widened right after the fork. A raw string cannot be told from a JSON
-//   string in that data, so payload__type stays 'string' where v3 writes
-//   'raw-string'.
+//   widened right after the fork.
+//
+// The string / raw-string problem, and --resolve-payload-type:
+//   mqsh2influx only ever saw the *parsed* payload, so it recorded
+//   __payload__type = 'string' both for a quoted JSON string ("x") and for a
+//   bare one (x). v3 distinguishes them — 'string' and 'raw-string' — and
+//   copying the source value verbatim therefore mislabels whichever case was
+//   more common. In the reference estate that is not close: 438,417,820
+//   raw-string points against 13 string ones, and all 13 are the payload '""'
+//   from one publisher. Mislabelling would make payload__type answer the same
+//   query differently on either side of the migration cutoff.
+//   --resolve-payload-type decides per measurement from the payload__type
+//   values the target (or --resolve-url) already holds for that topic: exactly
+//   one of the two in its history means the publisher sends that, so the
+//   migrated points get it too. No history, or both present, falls back to
+//   'raw-string' and marks the point migration_note=unsafe_payload_type rather
+//   than implying the value is known.
+//   One case needs no reference and keeps 'string': a stored empty string can
+//   only have come from the payload '""', since a zero-byte payload was typed
+//   'empty' instead.
+//   Verified against an hour where both tools ran in parallel — 2584 source
+//   points typed 'string' became 2584 'raw-string', matching the live bridge's
+//   own 2584 for the same hour across the same 47 measurements, with no
+//   measurement left undecided.
 //
 // --static-tag.<key>=<value> attaches a constant tag to every migrated point,
 // the same option index.js offers for live messages. Worth using for
@@ -89,6 +110,9 @@ const config = yargs(hideBin(process.argv))
     .describe('source-schema', 'tool that wrote the source database').choices('source-schema', SOURCE_SCHEMAS)
     .describe('keep-tag', 'tag key that must stay an InfluxDB tag; repeat for every key you ever passed via --static-tag (mqtt-json2influxdb schema only)').array('keep-tag')
     .describe('static-tag', 'constant tag attached to every migrated point, e.g. --static-tag.imported=mqsh2influx. Part of the series key, so it cannot be corrected afterwards. Unlike --keep-tag, which preserves a tag the source already carries')
+    .describe('resolve-payload-type', 'mqsh2influx only: decide string vs raw-string per measurement from the payload__type values the target already holds, rather than copying the source value (which recorded "string" for both). Measurements the target cannot decide get raw-string plus migration_note=unsafe_payload_type').boolean('resolve-payload-type')
+    .describe('resolve-scope-tag', 'restricts the --resolve-payload-type lookup to target series carrying this tag, e.g. --resolve-scope-tag.mqtt.url=mqtt://broker:1883. Use it when the target holds more than one broker under the same topic names')
+    .describe('resolve-url', 'database the --resolve-payload-type lookup reads, when that is not the target itself — needed when migrating into a fresh database, which holds no v3 history to decide from. Read-only').string('resolve-url')
     .describe('chunk-size', 'points per read/write batch')
     .describe('chunk-cells', 'cap on rows × columns per read; keeps responses small for measurements with very many field keys (e.g. zigbee2mqtt bridge topics)')
     .describe('from', 'only migrate points with time >= this (ISO 8601 or nanosecond epoch)').string('from')
@@ -98,6 +122,7 @@ const config = yargs(hideBin(process.argv))
     .default({
         'source-schema': 'mqtt-json2influxdb',
         'keep-tag': [],
+        'resolve-payload-type': false,
         'chunk-size': 5000,
         'chunk-cells': 2_000_000,
         'marker-file': 'migrate-database.marker.json',
@@ -118,26 +143,89 @@ const KEEP_TAGS = new Set(['mqtt.retain', 'mqtt.qos', 'mqtt.dup', 'mqtt.url', ..
 // corrected later — reject anything suspect before a single point is written.
 // `--static-tag=foo` (no key) parses as a string, which would otherwise spread
 // into tags {0: 'f', 1: 'o', 2: 'o'}.
-const STATIC_TAGS = {};
-if (config.staticTag !== undefined) {
-    if (typeof config.staticTag !== 'object' || Array.isArray(config.staticTag)) {
-        console.error('--static-tag needs a key, e.g. --static-tag.imported=mqsh2influx');
+// yargs reads every dot as nesting, so --x.mqtt.url=y arrives as
+// {mqtt: {url: 'y'}} — flatten it back to the dotted tag key it was written as.
+function parseTagOption(value, option, example) {
+    const tags = {};
+    if (value === undefined) {
+        return tags;
+    }
+
+    if (typeof value !== 'object' || Array.isArray(value)) {
+        console.error(`--${option} needs a key, e.g. --${option}.${example}`);
         process.exit(1);
     }
 
-    for (const [k, v] of Object.entries(config.staticTag)) {
-        if (v === null || typeof v === 'object' || String(v) === '') {
-            console.error(`--static-tag.${k} needs a non-empty scalar value`);
-            process.exit(1);
+    const walk = (object, prefix) => {
+        for (const [k, v] of Object.entries(object)) {
+            const key = prefix === '' ? k : `${prefix}.${k}`;
+            if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+                walk(v, key);
+            } else if (v === null || Array.isArray(v) || String(v) === '') {
+                console.error(`--${option}.${key} needs a non-empty scalar value`);
+                process.exit(1);
+            } else {
+                tags[key] = String(v);
+            }
         }
+    };
 
-        STATIC_TAGS[k] = String(v);
-    }
+    walk(value, '');
+    return tags;
 }
+
+const STATIC_TAGS = parseTagOption(config.staticTag, 'static-tag', 'imported=mqsh2influx');
+const RESOLVE_SCOPE_TAGS = parseTagOption(config.resolveScopeTag, 'resolve-scope-tag', 'mqtt.url=mqtt://broker:1883');
 
 // mqsh2influx put `typeof message` in __payload__type for anything that was
 // not an object or array, plus 'null' and 'empty'
 const MQSH_SCALAR_TYPES = new Set(['number', 'string', 'boolean', 'null', 'empty']);
+
+// The two payload types that describe a string; the pair this tool can tell
+// apart and mqsh2influx could not (see --resolve-payload-type)
+const STRING_PAYLOAD_TYPES = new Set(['string', 'raw-string']);
+
+// Every mqsh2influx field key ends in one of these. Anything else is
+// corruption, and it does occur in real data: seven keys in the reference
+// database are single-bit flips of the '_' separator (0x5F → 0x1F or 0x7F) and
+// one is a valid key with ~40 bytes of binary appended. The separator comes
+// from a string literal in the source code, never from the payload, so this
+// happened below the application — RAM or the write path, not a publisher.
+// The default schema is exempt: v2 wrote user properties as plain, unsuffixed
+// string fields, so a missing suffix is normal there.
+const FIELD_SUFFIXES = new Set(['__type', '__string', '__number', '__boolean']);
+
+function isCorruptFieldKey(key) {
+    const index = key.lastIndexOf('__');
+    return index < 1 || !FIELD_SUFFIXES.has(key.slice(index));
+}
+
+// What payload__type a migrated 'string' point should carry, decided from the
+// values the target already holds for the same measurement. mqsh2influx wrote
+// 'string' for both a quoted JSON string and a bare one, so the source cannot
+// answer this; the live bridge's own history for that topic can.
+function resolvePayloadTypeFor(measurement, targetPayloadTypes) {
+    const present = targetPayloadTypes.get(measurement);
+    const strings = present === undefined
+        ? []
+        : [...present].filter(type => STRING_PAYLOAD_TYPES.has(type));
+
+    // Exactly one of the two in the target's history: that is what this
+    // publisher sends, so the migrated points get the same value.
+    if (strings.length === 1) {
+        return {value: strings[0], unsafe: false};
+    }
+
+    // No target history for the measurement, or both types present. 'raw-string'
+    // is right for the overwhelming majority — 438,417,820 raw-string against 13
+    // string in the reference database — but say so rather than imply certainty.
+    return {value: 'raw-string', unsafe: true};
+}
+
+// Values of the migration_note tag. Points needing both carry them joined by
+// '+', so a single tag key covers every combination.
+const NOTE_CORRUPTED = 'corrupted';
+const NOTE_UNSAFE_TYPE = 'unsafe_payload_type';
 
 // One entry per --source-schema. `markerField` is a field every point of that
 // schema carries, used to count points; the two transforms turn one source
@@ -178,12 +266,16 @@ const SCHEMAS = {
                 }
             }
 
-            return fields;
+            return {fields, notes: []};
         },
     },
 
     mqsh2influx: {
         markerField: '__payload__type',
+
+        // Every field key this schema wrote carries a type suffix, so one that
+        // does not is corrupt rather than merely unusual
+        validateFieldKeys: true,
 
         // On MQTT 3.1.1 a received message carries retain=true only when the
         // broker replays it from its retained store at subscribe time, so these
@@ -211,7 +303,7 @@ const SCHEMAS = {
             return {outTags, seriesFields: {}};
         },
 
-        transformFields(row, tagKeySet) {
+        transformFields(row, tagKeySet, payloadTypeOverride) {
             const raw = {};
             for (const [k, v] of Object.entries(row)) {
                 if (k === 'time' || tagKeySet.has(k) || v === null || v === undefined) {
@@ -229,19 +321,20 @@ const SCHEMAS = {
 
             // Group the suffixes per value: val__type, val__string and
             // val__number all describe the one value `val`
+            const notes = [];
             const fields = {};
             const values = new Map();
             for (const [k, v] of Object.entries(raw)) {
-                const index = k.lastIndexOf('__');
-                if (index < 1) {
-                    // No type suffix at all. A handful of keys in real data are
-                    // corrupted ('browser.version_<0x7f>string'), so keep the
-                    // value, but still namespace it: the target schema should
-                    // only ever carry payload* fields.
+                if (isCorruptFieldKey(k)) {
+                    // Keep the value, but namespace it (the target schema should
+                    // only ever carry payload* fields) and mark the point, so a
+                    // corrupt key never passes silently.
                     fields['payload.' + k] = v;
+                    notes.push(NOTE_CORRUPTED);
                     continue;
                 }
 
+                const index = k.lastIndexOf('__');
                 const base = k.slice(0, index);
                 if (!values.has(base)) {
                     values.set(base, {});
@@ -267,10 +360,31 @@ const SCHEMAS = {
             // Authoritative, and set last: for a zero-byte payload val__type
             // says 'null' while __payload__type says 'empty'
             if (payloadType !== undefined) {
-                fields.payload__type = payloadType;
+                let outType = payloadType;
+
+                // mqsh2influx recorded 'string' whether the payload was a quoted
+                // JSON string or a bare one, because it only ever saw the parsed
+                // value. --resolve-payload-type substitutes what the target's own
+                // history says the publisher actually sends.
+                if (payloadTypeOverride !== undefined && payloadType === 'string') {
+                    // Except for one case that *is* knowable: a stored empty
+                    // string can only have come from the payload '""', since a
+                    // zero-byte payload was typed 'empty' instead. That one is a
+                    // real JSON string and keeps its type.
+                    if (values.get('val')?.__string === '') {
+                        outType = 'string';
+                    } else {
+                        outType = payloadTypeOverride.value;
+                        if (payloadTypeOverride.unsafe) {
+                            notes.push(NOTE_UNSAFE_TYPE);
+                        }
+                    }
+                }
+
+                fields.payload__type = outType;
             }
 
-            return fields;
+            return {fields, notes};
         },
     },
 };
@@ -348,6 +462,12 @@ const markerConfig = {
     // crash and another way after it — unfixable, tags being in the series key
     keepTag: [...config.keepTag].sort(),
     staticTag: STATIC_TAGS,
+    // Decides payload__type values and whether migration_note is written, so a
+    // resume with a different setting would leave the import inconsistent in
+    // exactly the same unfixable way a changed tag set would
+    resolvePayloadType: config.resolvePayloadType,
+    resolveScopeTag: RESOLVE_SCOPE_TAGS,
+    resolveUrl: config.resolveUrl ?? null,
 };
 
 function loadMarker() {
@@ -438,6 +558,80 @@ async function main() {
         fieldCountByMeasurement.set(group.name, group.rows.length);
     }
 
+    // Pre-flight, and free: the field keys are already in hand for the chunk
+    // sizing above. A key without a valid type suffix is corruption, so list it
+    // now instead of letting it pass unnoticed mid-run. The per-point
+    // migration_note tag then records which points actually carried one — a key
+    // can sit in the field-key index with every point behind it long deleted.
+    const corruptFieldKeys = [];
+    if (schema.validateFieldKeys) {
+        for (const group of fieldCountResult.groups()) {
+            for (const row of group.rows) {
+                if (isCorruptFieldKey(row.fieldKey)) {
+                    corruptFieldKeys.push({measurement: group.name, fieldKey: row.fieldKey});
+                }
+            }
+        }
+
+        if (corruptFieldKeys.length > 0) {
+            console.error(`warning: ${corruptFieldKeys.length} corrupt field key(s) in the source; `
+                + `any point carrying one is written with migration_note=${NOTE_CORRUPTED}`);
+            for (const {measurement, fieldKey} of corruptFieldKeys) {
+                console.error(`  ${measurement}: ${JSON.stringify(fieldKey)}`);
+            }
+        }
+    }
+
+    // Recorded in the checkpoint so an interrupted run keeps its tally, and
+    // printed again at the end — the marker file is deleted on success, so the
+    // final summary is the copy that survives
+    marker.notes ??= {};
+    marker.notes.corruptFieldKeys = corruptFieldKeys;
+    const noteCounts = new Map(Object.entries(marker.notes.migrationNote ?? {}));
+
+    // --resolve-payload-type: one query yields the payload__type values the
+    // target already holds for every measurement, optionally scoped to a single
+    // broker when several share topic names in the same database.
+    const targetPayloadTypes = new Map();
+    if (config.resolvePayloadType) {
+        const scope = Object.entries(RESOLVE_SCOPE_TAGS)
+            .map(([k, v]) => `${quoteId(k)} = ${quoteString(v)}`)
+            .join(' AND ');
+        const reference = config.resolveUrl === undefined
+            ? target
+            : influxFromUrl(config.resolveUrl, config.requestTimeout);
+        console.error(`reading payload__type values from ${redactUrl(config.resolveUrl ?? config.targetUrl)}`
+            + `${scope === '' ? '' : ` where ${scope}`} …`);
+
+        // One counted query per string type rather than SELECT DISTINCT over the
+        // whole field: DISTINCT has to build a set for every measurement and did
+        // not return at all against a 2299-measurement, 880-million-point
+        // reference, while these answer the only question that matters — does
+        // this measurement ever carry that type — and return just the
+        // measurements that do.
+        for (const type of STRING_PAYLOAD_TYPES) {
+            const conditions = [`"payload__type" = ${quoteString(type)}`, scope].filter(Boolean);
+            const result = await reference.query(
+                `SELECT count("payload__type") FROM /.*/ WHERE ${conditions.join(' AND ')}`,
+            );
+            for (const group of result.groups()) {
+                if ((group.rows[0]?.count ?? 0) === 0) {
+                    continue;
+                }
+
+                if (!targetPayloadTypes.has(group.name)) {
+                    targetPayloadTypes.set(group.name, new Set());
+                }
+
+                targetPayloadTypes.get(group.name).add(type);
+            }
+
+            console.error(`  payload__type='${type}': ${[...targetPayloadTypes.values()].filter(s => s.has(type)).length} measurement(s)`);
+        }
+
+        console.error(`reference holds a string payload type for ${targetPayloadTypes.size} measurement(s)`);
+    }
+
     const measurements = await source.getMeasurements();
     console.error(`counting points in ${measurements.length} measurements …`);
 
@@ -463,6 +657,12 @@ async function main() {
             const countsResult = await source.query(
                 `SELECT count(${quoteId(schema.markerField)}) FROM ${quoteId(measurement)} WHERE time > ${startCursor}${toCondition} GROUP BY *`,
             );
+
+            // Decided once per measurement: every series of a topic describes
+            // the same publisher, so they all resolve the same way
+            const payloadTypeOverride = config.resolvePayloadType
+                ? resolvePayloadTypeFor(measurement, targetPayloadTypes)
+                : undefined;
 
             for (const group of countsResult.groups()) {
                 // GROUP BY * reports absent tags as empty strings — drop those
@@ -522,6 +722,7 @@ async function main() {
                     chunkSize: Math.max(1, Math.min(config.chunkSize, Math.floor(config.chunkCells / columns))),
                     outTags,
                     seriesFields,
+                    payloadTypeOverride,
                 });
                 total += count;
             }
@@ -574,14 +775,25 @@ async function main() {
                 }
 
                 const points = rows.map(row => {
-                    const fields = {
-                        ...item.seriesFields,
-                        ...schema.transformFields(row, item.tagKeySet),
-                    };
+                    const {fields: rowFields, notes} = schema.transformFields(row, item.tagKeySet, item.payloadTypeOverride);
+                    const fields = {...item.seriesFields, ...rowFields};
 
+                    if (notes.length === 0) {
+                        return {
+                            measurement: item.escapedMeasurement,
+                            tags: item.outTags,
+                            fields,
+                            timestamp: row.time,
+                        };
+                    }
+
+                    // One tag key covers every combination, de-duplicated and
+                    // sorted so the same set always lands in the same series
+                    const note = [...new Set(notes)].sort().join('+');
+                    noteCounts.set(note, (noteCounts.get(note) ?? 0) + 1);
                     return {
                         measurement: item.escapedMeasurement,
-                        tags: item.outTags,
+                        tags: {...item.outTags, migration_note: note},
                         fields,
                         timestamp: row.time,
                     };
@@ -601,6 +813,7 @@ async function main() {
                 // checkpoint only re-writes one chunk onto identical points.
                 cursor = rows.at(-1).time.getNanoTime();
                 marker.cursor[item.key] = cursor;
+                marker.notes.migrationNote = Object.fromEntries(noteCounts);
                 saveMarker(marker);
 
                 if (rows.length < item.chunkSize) {
@@ -628,6 +841,18 @@ async function main() {
     }
 
     console.error(`done: migrated ${migrated} of ${total} points from ${redactUrl(config.sourceUrl)} to ${redactUrl(config.targetUrl)}`);
+
+    if (corruptFieldKeys.length > 0) {
+        console.error(`note: ${corruptFieldKeys.length} corrupt field key(s) seen in the source field-key index`);
+    }
+
+    for (const [note, count] of [...noteCounts].sort(([a], [b]) => a.localeCompare(b))) {
+        console.error(`note: migration_note=${note} written on ${count} point(s)`);
+    }
+
+    if (corruptFieldKeys.length > 0 && !noteCounts.has(NOTE_CORRUPTED)) {
+        console.error('note: no point carried a corrupt key — they exist only in the index, their points already deleted');
+    }
 }
 
 // Errors thrown from stream event handlers (deep inside the influx client)

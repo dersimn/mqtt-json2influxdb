@@ -59,9 +59,29 @@ Mosquitto, InfluxDB v1/v2, Grafana and a simulation-data generator.
   and makes the import removable with a single tag-equality `DELETE`) and wrong
   for `mqtt-json2influxdb`, where rewritten points are meant to land in the
   *same* series as the live data. Anything that changes the written tag set —
-  `--static-tag` and `--keep-tag` — belongs in `markerConfig`, or a crash plus a
+  `--static-tag`, `--keep-tag`, and the `--resolve-*` options below, which decide
+  `migration_note` — belongs in `markerConfig`, or a crash plus a
   resume with different options silently yields an import tagged one way before
   the crash and another way after it, which the series key makes unfixable.
+    `--resolve-payload-type` exists because mqsh2influx recorded
+  `__payload__type = 'string'` for both a quoted JSON string and a bare one, so
+  copying it mislabels 203,111,045 points — the live estate splits 438,417,820
+  `raw-string` against 13 `string`, and all 13 are the payload `""` from one
+  publisher. It decides per measurement from the `payload__type` the *target*
+  already holds for that topic, falling back to `raw-string` plus
+  `migration_note=unsafe_payload_type` where the target cannot decide. The lookup
+  is two counted queries, one per string type: `SELECT DISTINCT(payload__type)`
+  is the obvious alternative and does not return at all against 2299
+  measurements and 880M points. `--resolve-url` is needed whenever the target is
+  a *fresh* database, which by definition holds no history to decide from.
+  `valid_timestamp` is no help here — it is set only in mqsh2influx's object
+  branch, so all 25,768,811 points carrying it are `object` and none is a string.
+    Field keys are checked against the known suffix set, not merely for the
+  presence of `__`: of 19 corrupt keys in the real source, 11 (e.g.
+  `val__nu-ber`) contain a valid `__` and would otherwise reach the target as
+  `payload__nu-ber`. All 19 hold zero points — field-key index residue — so this
+  is a detector, and the code deliberately does not try to reconstruct the
+  intended key.
   The user-facing guides are `docs/migration.md` (v1.x/v2.x)
   and `docs/migration-mqsh2influx.md`; `docs/features/mqtt2influx-migration.md`
   covers the older `mqtt2influx` layout, which is deliberately not implemented

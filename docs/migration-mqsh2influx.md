@@ -70,9 +70,63 @@ string -> boolean patterns were widened right after the fork from mqsh2influx:
 `okay`, `failed` and `close` now produce the `__boolean`/`__number` fields that
 the old data is missing.
 
-One detail cannot be recovered: mqsh2influx derived the payload type from
-JavaScript's `typeof`, so an unquoted string is indistinguishable from a JSON
-string and keeps `payload__type = "string"` where v3 would write `"raw-string"`.
+## The payload type of a string, and `--resolve-payload-type`
+
+mqsh2influx only ever saw the *parsed* payload, so it recorded
+`__payload__type = "string"` both for a quoted JSON string (`"x"`) and for a bare
+one (`x`). v3 tells those apart as `string` and `raw-string`. The source cannot
+answer which it was, so copying the value over verbatim mislabels whichever case
+was more common - and in real data that is not close:
+
+| database | `payload__type` | measurements | points |
+| --- | --- | ---: | ---: |
+| `mqtt-json` (v3) | `raw-string` | 876 | 438,417,820 |
+| `mqtt-json` (v3) | `string` | 1 | 13 |
+| `smarthome` (mqsh) | `string` (would all be copied as-is) | 1530 | 203,111,045 |
+
+All 13 of the v3 `string` points are the payload `""` from a single publisher.
+Copying the source value therefore makes `payload__type = "string"` mean "quoted
+JSON string" on one side of the cutoff and "any string payload" on the other, so
+a dashboard filtering on `raw-string` silently drops the whole migrated era.
+
+    --resolve-payload-type
+
+decides it per measurement from the `payload__type` values the target already
+holds for that topic:
+
+- exactly one of `string` / `raw-string` in the target's history: the publisher
+  sends that, so the migrated points get the same value;
+- no history for the measurement, or both values present: fall back to
+  `raw-string` and tag the point `migration_note=unsafe_payload_type`, so the
+  guess is visible rather than implied.
+
+One case needs no reference at all and always keeps `string`: a stored *empty*
+string can only have come from the payload `""`, because a zero-byte payload was
+typed `empty` instead.
+
+When the target is a fresh database it holds no history to decide from, so point
+the lookup at the live one instead - it is read-only:
+
+    --resolve-url http://user:password@host:8086/mqtt-json
+
+and, if several brokers share topic names in the same database, narrow it:
+
+    --resolve-scope-tag.mqtt.url=mqtt://broker:1883
+
+The lookup is two counted queries (`WHERE payload__type = 'raw-string'` and
+`= 'string'`) over the whole reference database, run once at startup. Do not
+reach for `SELECT DISTINCT(payload__type)` instead: it has to build a set per
+measurement and does not return at all on a 2299-measurement, 880-million-point
+database.
+
+Verified on an hour where both tools ran in parallel (2025-01-07T10:00-11:00Z,
+217 measurements): 2584 source points typed `string` became 2584 `raw-string`,
+matching the live bridge's own 2584 across the same 47 measurements, with no
+measurement left undecided and no `migration_note` written. Per-minute point
+counts agreed within 1 in all 13,020 buckets, and all 4542 buckets with a
+numeric mean on both sides matched exactly. The same migration without the flag
+wrote 2584 `string` and zero `raw-string` - no overlap with the live data at all.
+
 The values themselves (`payload__string`, `payload__number`, `payload__boolean`)
 come out identical to what the current version writes for the same message.
 
@@ -81,12 +135,42 @@ come out identical to what the current version writes for the same message.
 own `--static-tag`, below, is a different thing: it *adds* a tag rather than
 preserving one the source already carries.)
 
+## Corrupt field keys
+
+Every field key mqsh2influx wrote ends in `__type`, `__string`, `__number` or
+`__boolean`, so one that does not is corruption. The migration checks this
+before it writes anything - the field keys are already in hand for the chunk
+sizing - lists what it finds, and tags any point that actually carries such a key
+`migration_note=corrupted` rather than letting it pass unnoticed. The keys are
+also recorded in the marker file; since that file is deleted on success, the
+closing summary is the copy that survives.
+
+The reference database has 19 of them, and they are hardware faults rather than
+a bug. Seventeen are a single flipped bit in one byte - eleven inside the type
+suffix (`__numbe2`, `__st2ing`, `__ty0e`, `__nu-ber`, `__4ype`, `__str)ng`,
+`__n5mber`, `__3tring`) and six on the `__` separator itself (`_<0x1f>string`,
+`<0x1f>_number`) - and in sixteen of those the same bit, `0x40`, is cleared. One
+more sets `0x20` instead, and one key has roughly 40 bytes of binary appended,
+which is a length error rather than a flip. The `__` separator comes from a
+string literal in this tool's source, never from the payload, and an unescaped
+`0x1f` inside a JSON string would have made `JSON.parse` reject the message
+outright - so the corruption happened below the application, in memory or on the
+write path, not at a publisher.
+
+All 19 carry **zero** points: they sit in the field-key index with their points
+long deleted, which is why the migration reports them and then writes no
+`migration_note=corrupted` at all. Checking the index is still worth it, because
+eleven of the nineteen look structurally valid to a naive test - `val__nu-ber`
+has a perfectly good `__` in it - and would otherwise be carried into the target
+as a field named `payload__nu-ber`.
+
 ## Marking the imported data
 
-The old data is close to what the current bridge writes, but not identical: the
-payload type of an unquoted string stays `string` instead of `raw-string`, and
-`mqtt.retain`, `mqtt.qos`, `mqtt.dup` and `mqtt.url` are missing entirely. Adding
-a constant tag records where a point came from:
+The old data is close to what the current bridge writes, but not identical:
+`mqtt.retain`, `mqtt.qos`, `mqtt.dup` and `mqtt.url` are missing entirely, and
+without `--resolve-payload-type` the payload type of an unquoted string stays
+`string` instead of `raw-string`. Adding a constant tag records where a point
+came from:
 
     --static-tag.imported=mqsh2influx
 
@@ -122,6 +206,18 @@ missing column is an error rather than an empty string, so there the test is
 What the tag does not do is make queries safe by itself. A panel that does not
 mention it still reads both sources and still double-counts across an overlap;
 `--to` is what prevents that. The tag is what lets you audit and reverse it.
+
+**Check whether the tag is still there by counting points, never with
+`SHOW TAG VALUES`.** A tag key stays in the index after every point carrying it
+has been deleted, and the v1 compatibility layer keeps reporting it until a
+compaction. On a database whose import had been fully rolled back,
+`SHOW TAG VALUES WITH KEY = "imported"` still listed 16 measurements while
+`SELECT count(payload__type) ... WHERE "imported" = 'mqsh2influx'` and
+`SHOW SERIES WHERE "imported" = 'mqsh2influx'` both returned nothing. Reproduced
+on a clean InfluxDB 2.7, so it is normal behaviour rather than a damaged index.
+Use:
+
+    SELECT count("payload__type") FROM /.*/ WHERE "imported" = 'mqsh2influx'
 
 Do **not** use `--static-tag` for `--source-schema mqtt-json2influxdb`. That
 migration reshapes this tool's own data, where the rewritten points are supposed
@@ -237,3 +333,34 @@ The trap is measuring the cutoff *while* a partial import sits in the target.
 `first()` would then report where the import starts rather than where the bridge
 starts, and feeding that back into `--to` would stop the next run almost
 immediately. Record the cutoff before the first import and keep it.
+
+### Checking the import afterwards
+
+Dropping `valid_timestamp` merges series: where a measurement had both a
+`valid_timestamp=true` and a `valid_timestamp=false` series under
+`retain=false`, the two become one. That is harmless on its own, but two points
+landing on the same timestamp in the merged series overwrite each other, and
+mqsh2influx substituted `message.ts` at millisecond resolution, so a collision
+needs two publishes in the same millisecond.
+
+The series index says which measurements are exposed to it, at no scan cost -
+`SHOW SERIES`, then group by measurement and count the surviving tag
+combinations. On the reference database that is **152 of 4061** measurements.
+Whether any of them actually collided is only answerable afterwards, by
+comparing per-measurement point counts between source and target for those
+topics; a shortfall in the target is a collision.
+
+Comparing the two databases is worth doing in general when the tools ran in
+parallel, because that overlap is the only place the migration can be checked
+against an independent recording of the same messages. Timestamps will not line
+up exactly - the two tools received each message separately - so compare
+aggregates over time buckets rather than individual points:
+
+    SELECT count("payload__type"), mean("payload__number") FROM /.*/
+      WHERE time >= '<start>' AND time < '<end>' GROUP BY time(1m)
+
+run against both, then compare per measurement and bucket. On a one-hour sample
+this reported 217 measurements on both sides, identical counts in 12,990 of
+13,020 buckets and within one in all of them (the source recorded 24 more object
+payloads than the bridge over the hour), and exactly equal means in all 4542
+buckets that had a numeric value on both sides.
