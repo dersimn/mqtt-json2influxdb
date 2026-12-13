@@ -67,6 +67,13 @@ Expect this to take hours for a few hundred million points, with several minutes
 ## Options
 
 - `--keep-tag` - **required if you ever used `--static-tag`.** v1 stored MQTT user properties as tags, and they are indistinguishable from your own static tags. Pass every static tag key you used (`--keep-tag room --keep-tag host`), otherwise those tags get converted into `userproperty.*` fields.
+- `--static-tag` - attach a constant tag to every migrated point, e.g.
+  `--static-tag.imported=mqsh2influx`. Useful when migrating from `mqsh2influx`,
+  whose points land in their own series anyway - see [Marking the imported
+  data](migration-mqsh2influx.md#marking-the-imported-data). Avoid it for the
+  default `mqtt-json2influxdb` schema, where migrated points are meant to land in
+  the same series as the live data. Tags are part of the series key, so this
+  cannot be corrected after the run.
 - `--from`, `--to` - migrate only a time range, e.g. `--from 2024-01-01T00:00:00Z`. Accepts ISO 8601 or a nanosecond epoch, `--from` is inclusive, `--to` is exclusive.
 - `--chunk-size`, `--chunk-cells` - read/write batch size. `--chunk-cells` additionally caps rows × columns per read, because `SELECT *` returns every field key a measurement has ever seen: topics that flatten into thousands of fields (`zigbee/bridge/devices` and the like) would otherwise produce responses too large for Node to buffer. Lower it if you still hit `RangeError: Invalid string length`. The same cap also
   limits how many rows go into one write, so lower it as well if the target

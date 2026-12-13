@@ -11,12 +11,17 @@ is migrated by the same script, by adding `--source-schema mqsh2influx`:
             --source-schema mqsh2influx \
             --source-url http://migrate:migratepassword@host.docker.internal:8086/mqsh \
             --target-url http://migrate:migratepassword@host.docker.internal:8086/mydatabasename \
+            --static-tag.imported=mqsh2influx \
             --marker-file /state/marker-mqsh.json
 
 Preparing the target database, and the options that apply to both schemas, are
-described in [Migration to the v3 Schema](migration.md). If both tools wrote to
-their databases for an overlapping period, decide on `--to` first - see
-[If both tools ran in parallel](#if-both-tools-ran-in-parallel).
+described in [Migration to the v3 Schema](migration.md).
+
+Two decisions cannot be revisited once the data is written, so make them before
+the real run: `--static-tag` (see [Marking the imported
+data](#marking-the-imported-data)) and, if both tools wrote to their databases
+for an overlapping period, `--to` (see [If both tools ran in
+parallel](#if-both-tools-ran-in-parallel)).
 
 Measurement names need no change, because mqsh2influx also stored the raw topic,
 so its points land in the same measurements as the current data. The rest is a
@@ -57,7 +62,8 @@ The two tags cannot be mapped onto each other, so the migration does not try:
 Migrated points therefore carry no tags at all and form their own series, rather
 than joining the current series for the same measurement. Queries that do not
 filter on tags - the usual case in Grafana - still see one continuous history per
-topic.
+topic. Because that split exists either way, it is worth naming it with a tag of
+your own - see [Marking the imported data](#marking-the-imported-data).
 
 String values are converted again rather than copied over, because the
 string -> boolean patterns were widened right after the fork from mqsh2influx:
@@ -70,8 +76,46 @@ string and keeps `payload__type = "string"` where v3 would write `"raw-string"`.
 The values themselves (`payload__string`, `payload__number`, `payload__boolean`)
 come out identical to what the current version writes for the same message.
 
-`--keep-tag` has no effect for this schema, since mqsh2influx had no
-`--static-tag` and never stored MQTT user properties.
+`--keep-tag` has no effect for this schema, since mqsh2influx itself had no
+`--static-tag` option and never stored MQTT user properties. (The migration's
+own `--static-tag`, below, is a different thing: it *adds* a tag rather than
+preserving one the source already carries.)
+
+## Marking the imported data
+
+The old data is close to what the current bridge writes, but not identical: the
+payload type of an unquoted string stays `string` instead of `raw-string`, and
+`mqtt.retain`, `mqtt.qos`, `mqtt.dup` and `mqtt.url` are missing entirely. Adding
+a constant tag records where a point came from:
+
+    --static-tag.imported=mqsh2influx
+
+Recommended, for three reasons:
+
+- **It costs nothing.** The migrated points are already in their own series,
+  because they carry none of the `mqtt.*` tags that every live point has. The tag
+  names that split instead of leaving it implicit. A constant value adds no
+  cardinality either - each series key just grows by one key/value pair.
+- **It makes the import undoable.** Tag equality is a predicate `DELETE` accepts,
+  so a run that went wrong can be removed in one statement:
+
+      DELETE WHERE "imported" = 'mqsh2influx'
+
+  Without the tag you would have to express "the series that have no
+  `mqtt.retain`", which the delete predicate has no operator for, and deleting a
+  time range instead would take the live data in that range with it.
+- **It cannot be added later.** Tags are part of the series key, so neither
+  adding, renaming nor removing this tag is possible afterwards - it would mean
+  deleting and re-running the whole import.
+
+What it does not do is make queries safe by itself. A panel that does not mention
+the tag still reads both sources and still double-counts across an overlap; `--to`
+is what prevents that. The tag is what lets you audit and reverse it.
+
+Do **not** use `--static-tag` for `--source-schema mqtt-json2influxdb`. That
+migration reshapes this tool's own data, where the rewritten points are supposed
+to land in the *same* series as the live data so the history stays continuous,
+and a marker tag would fork it.
 
 ## If both tools ran in parallel
 

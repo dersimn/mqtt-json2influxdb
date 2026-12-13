@@ -26,11 +26,33 @@
 //   string in that data, so payload__type stays 'string' where v3 writes
 //   'raw-string'.
 //
+// --static-tag.<key>=<value> attaches a constant tag to every migrated point,
+// the same option index.js offers for live messages. Worth using for
+// mqsh2influx: that data already lands in different series than the live
+// bridge's, because it carries none of the mqtt.* tags, so a marker such as
+// --static-tag.imported=mqsh2influx names a split that exists either way. It
+// also makes the import undoable — tag equality is the one predicate DELETE
+// accepts, while "the series that have no mqtt.retain" is not expressible.
+// A constant value costs no cardinality: each series key grows by one pair.
+//   Do not use it for the mqtt-json2influxdb schema. There the rewritten
+// points are meant to land in the *same* series as the live data, and a
+// marker tag would fork a history that is supposed to be continuous.
+//   Tags are part of the series key, so this cannot be added, removed or
+// corrected afterwards without re-running the whole import — decide before
+// the real run, not after it.
+//
 // Usage:
 //   node migrate-database.js \
 //       --source-url http://host:8086/mqtt \
 //       --target-url http://host:8086/mqtt_v3 \
 //       --keep-tag room --keep-tag host       # every key you used with --static-tag
+//
+//   node migrate-database.js \
+//       --source-url http://host:8086/smarthome \
+//       --target-url http://host:8086/mqtt_v3 \
+//       --source-schema mqsh2influx \
+//       --to 2025-01-06T17:28:27.090Z \
+//       --static-tag.imported=mqsh2influx
 //
 // Progress is checkpointed to a marker file after every chunk; if the script
 // crashes, run it again with the same options to resume where it left off.
@@ -64,6 +86,7 @@ const config = yargs(hideBin(process.argv))
     .describe('target-url', 'url of the new (v3 schema) database, created if missing')
     .describe('source-schema', 'tool that wrote the source database').choices('source-schema', SOURCE_SCHEMAS)
     .describe('keep-tag', 'tag key that must stay an InfluxDB tag; repeat for every key you ever passed via --static-tag (mqtt-json2influxdb schema only)').array('keep-tag')
+    .describe('static-tag', 'constant tag attached to every migrated point, e.g. --static-tag.imported=mqsh2influx. Part of the series key, so it cannot be corrected afterwards. Unlike --keep-tag, which preserves a tag the source already carries')
     .describe('chunk-size', 'points per read/write batch')
     .describe('chunk-cells', 'cap on rows × columns per read; keeps responses small for measurements with very many field keys (e.g. zigbee2mqtt bridge topics)')
     .describe('from', 'only migrate points with time >= this (ISO 8601 or nanosecond epoch)').string('from')
@@ -88,6 +111,27 @@ const RENAME_TAGS = new Map([
     ['$BROKER_URL', 'mqtt.url'],
 ]);
 const KEEP_TAGS = new Set(['mqtt.retain', 'mqtt.qos', 'mqtt.dup', 'mqtt.url', ...config.keepTag]);
+
+// Written into the series key of every migrated point, so a typo cannot be
+// corrected later — reject anything suspect before a single point is written.
+// `--static-tag=foo` (no key) parses as a string, which would otherwise spread
+// into tags {0: 'f', 1: 'o', 2: 'o'}.
+const STATIC_TAGS = {};
+if (config.staticTag !== undefined) {
+    if (typeof config.staticTag !== 'object' || Array.isArray(config.staticTag)) {
+        console.error('--static-tag needs a key, e.g. --static-tag.imported=mqsh2influx');
+        process.exit(1);
+    }
+
+    for (const [k, v] of Object.entries(config.staticTag)) {
+        if (v === null || typeof v === 'object' || String(v) === '') {
+            console.error(`--static-tag.${k} needs a non-empty scalar value`);
+            process.exit(1);
+        }
+
+        STATIC_TAGS[k] = String(v);
+    }
+}
 
 // mqsh2influx put `typeof message` in __payload__type for anything that was
 // not an object or array, plus 'null' and 'empty'
@@ -297,6 +341,11 @@ const markerConfig = {
     targetUrl: config.targetUrl,
     from: config.from ?? null,
     to: config.to ?? null,
+    // Both decide the tag set of every written point, so resuming with other
+    // values would silently produce an import that is tagged one way up to the
+    // crash and another way after it — unfixable, tags being in the series key
+    keepTag: [...config.keepTag].sort(),
+    staticTag: STATIC_TAGS,
 };
 
 function loadMarker() {
@@ -455,6 +504,7 @@ async function main() {
 
                 // Transform the tag set once per series
                 const {outTags, seriesFields} = schema.transformTags(tags);
+                Object.assign(outTags, STATIC_TAGS);
 
                 const columns = (fieldCountByMeasurement.get(measurement) ?? 0) + tagKeys.length + 1;
                 work.push({

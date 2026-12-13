@@ -53,7 +53,16 @@ Mosquitto, InfluxDB v1/v2, Grafana and a simulation-data generator.
   v1/v2 data) or `mqsh2influx` (the predecessor). Each entry supplies a
   `markerField` for counting plus `transformTags`/`transformFields`, and
   optionally `skipSeries`; adding a layout means adding an entry, not branching
-  inside the loops. The user-facing guides are `docs/migration.md` (v1.x/v2.x)
+  inside the loops. `--static-tag` mirrors the bridge's own option and writes a
+  constant tag onto every migrated point; it is recommended for `mqsh2influx`
+  (whose points already form their own series, so the tag only names that split
+  and makes the import removable with a single tag-equality `DELETE`) and wrong
+  for `mqtt-json2influxdb`, where rewritten points are meant to land in the
+  *same* series as the live data. Anything that changes the written tag set —
+  `--static-tag` and `--keep-tag` — belongs in `markerConfig`, or a crash plus a
+  resume with different options silently yields an import tagged one way before
+  the crash and another way after it, which the series key makes unfixable.
+  The user-facing guides are `docs/migration.md` (v1.x/v2.x)
   and `docs/migration-mqsh2influx.md`; `docs/features/mqtt2influx-migration.md`
   covers the older `mqtt2influx` layout, which is deliberately not implemented
   yet.
