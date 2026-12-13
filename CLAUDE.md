@@ -155,6 +155,17 @@ Two CI gotchas:
   that installed `latest` of several unpinned packages and broke permanently
   when one of them released a new major.
 
+`.github/dependabot.yml` watches two ecosystems, with deliberately different
+commit prefixes: `docker` uses `fix:` because a base-image bump changes the
+shipped image and should cut a patch release, while `github-actions` uses `ci:`
+because bumping an action changes no shipped file. Action updates are grouped
+into one weekly PR. Both are still built before merging, since the Docker
+workflow runs on every branch push — which is the only safe way to validate a
+workflow change, given the tagged-commit gotcha above.
+
 Note that `semantic-release` does not commit the version bump, so the `version`
 in package.json stays `1.0.0` in git. `--version` and the startup log line
-report that, not the Docker tag.
+report that, not the Docker tag — the published v3.2.0 image prints `1.0.0`.
+The plugin that would fix this, `@semantic-release/git`, is already bundled by
+`cycjimmy/semantic-release-action` (since v4), so enabling it is a `release`
+config change in package.json and needs no `extra_plugins`.

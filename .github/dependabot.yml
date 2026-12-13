@@ -10,3 +10,21 @@ updates:
       prefix: fix
       prefix-development: chore
       include: scope
+
+  # Actions drifted years behind because only `docker` was watched here.
+  # Grouped into one PR, and `ci:` so a bumped action does not cut a release:
+  # it changes no shipped file. The Docker workflow runs on every branch push,
+  # so the bump is still built and pushed before it is merged - which matters,
+  # because a tag build uses the workflow file as it exists in the tagged
+  # commit, and a broken one cannot be fixed for that tag afterwards.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      actions:
+        patterns:
+          - '*'
