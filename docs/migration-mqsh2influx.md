@@ -96,21 +96,32 @@ Recommended, for three reasons:
   because they carry none of the `mqtt.*` tags that every live point has. The tag
   names that split instead of leaving it implicit. A constant value adds no
   cardinality either - each series key just grows by one key/value pair.
-- **It makes the import undoable.** Tag equality is a predicate `DELETE` accepts,
-  so a run that went wrong can be removed in one statement:
+- **It makes the import undoable.** Tag equality is a positive predicate, so a
+  run that went wrong can be removed in one statement, whatever time range it
+  covered:
 
       DELETE WHERE "imported" = 'mqsh2influx'
-
-  Without the tag you would have to express "the series that have no
-  `mqtt.retain`", which the delete predicate has no operator for, and deleting a
-  time range instead would take the live data in that range with it.
 - **It cannot be added later.** Tags are part of the series key, so neither
   adding, renaming nor removing this tag is possible afterwards - it would mean
   deleting and re-running the whole import.
 
-What it does not do is make queries safe by itself. A panel that does not mention
-the tag still reads both sources and still double-counts across an overlap; `--to`
-is what prevents that. The tag is what lets you audit and reverse it.
+Both directions are filterable, including the one the tag is *missing* from.
+InfluxQL treats a tag that a point does not carry as an empty string, so all
+three of these work, and `DELETE` accepts them as well:
+
+    WHERE "imported" = 'mqsh2influx'     -- migrated points only
+    WHERE "imported" = ''                -- live points only
+    WHERE "imported" != 'mqsh2influx'    -- live points only
+
+In Flux the column genuinely does not exist on a live point, and reading a
+missing column is an error rather than an empty string, so there the test is
+`exists`:
+
+    |> filter(fn: (r) => not exists r.imported)
+
+What the tag does not do is make queries safe by itself. A panel that does not
+mention it still reads both sources and still double-counts across an overlap;
+`--to` is what prevents that. The tag is what lets you audit and reverse it.
 
 Do **not** use `--static-tag` for `--source-schema mqtt-json2influxdb`. That
 migration reshapes this tool's own data, where the rewritten points are supposed

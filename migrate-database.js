@@ -31,8 +31,10 @@
 // mqsh2influx: that data already lands in different series than the live
 // bridge's, because it carries none of the mqtt.* tags, so a marker such as
 // --static-tag.imported=mqsh2influx names a split that exists either way. It
-// also makes the import undoable — tag equality is the one predicate DELETE
-// accepts, while "the series that have no mqtt.retain" is not expressible.
+// also makes the import undoable: DELETE WHERE "imported" = '…' removes the
+// run whatever range it covered, as a positive predicate that does not rely on
+// InfluxQL reading a tag a point does not carry as an empty string (which it
+// does, so filtering for the tag's absence works too).
 // A constant value costs no cardinality: each series key grows by one pair.
 //   Do not use it for the mqtt-json2influxdb schema. There the rewritten
 // points are meant to land in the *same* series as the live data, and a
