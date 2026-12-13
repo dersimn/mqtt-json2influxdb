@@ -99,9 +99,15 @@ import Influx from 'influx';
 import cliProgress from 'cli-progress';
 import yargs from 'yargs';
 import {hideBin} from 'yargs/helpers';
-import processKeyValue from './lib/process-key-value.js';
-
-const SOURCE_SCHEMAS = ['mqtt-json2influxdb', 'mqsh2influx'];
+import {
+    SOURCE_SCHEMAS,
+    DEFAULT_KEEP_TAGS,
+    SCHEMAS,
+    STRING_PAYLOAD_TYPES,
+    isCorruptFieldKey,
+    resolvePayloadTypeFor,
+    NOTE_CORRUPTED,
+} from './lib/migration-schemas.js';
 
 const config = yargs(hideBin(process.argv))
     .usage('Usage: $0 --source-url <url> --target-url <url> [options]')
@@ -133,11 +139,7 @@ const config = yargs(hideBin(process.argv))
     .help('help')
     .argv;
 
-const RENAME_TAGS = new Map([
-    ['$RETAIN', 'mqtt.retain'],
-    ['$BROKER_URL', 'mqtt.url'],
-]);
-const KEEP_TAGS = new Set(['mqtt.retain', 'mqtt.qos', 'mqtt.dup', 'mqtt.url', ...config.keepTag]);
+const KEEP_TAGS = new Set([...DEFAULT_KEEP_TAGS, ...config.keepTag]);
 
 // Written into the series key of every migrated point, so a typo cannot be
 // corrected later — reject anything suspect before a single point is written.
@@ -176,218 +178,6 @@ function parseTagOption(value, option, example) {
 
 const STATIC_TAGS = parseTagOption(config.staticTag, 'static-tag', 'imported=mqsh2influx');
 const RESOLVE_SCOPE_TAGS = parseTagOption(config.resolveScopeTag, 'resolve-scope-tag', 'mqtt.url=mqtt://broker:1883');
-
-// mqsh2influx put `typeof message` in __payload__type for anything that was
-// not an object or array, plus 'null' and 'empty'
-const MQSH_SCALAR_TYPES = new Set(['number', 'string', 'boolean', 'null', 'empty']);
-
-// The two payload types that describe a string; the pair this tool can tell
-// apart and mqsh2influx could not (see --resolve-payload-type)
-const STRING_PAYLOAD_TYPES = new Set(['string', 'raw-string']);
-
-// Every mqsh2influx field key ends in one of these. Anything else is
-// corruption, and it does occur in real data: seven keys in the reference
-// database are single-bit flips of the '_' separator (0x5F → 0x1F or 0x7F) and
-// one is a valid key with ~40 bytes of binary appended. The separator comes
-// from a string literal in the source code, never from the payload, so this
-// happened below the application — RAM or the write path, not a publisher.
-// The default schema is exempt: v2 wrote user properties as plain, unsuffixed
-// string fields, so a missing suffix is normal there.
-const FIELD_SUFFIXES = new Set(['__type', '__string', '__number', '__boolean']);
-
-function isCorruptFieldKey(key) {
-    const index = key.lastIndexOf('__');
-    return index < 1 || !FIELD_SUFFIXES.has(key.slice(index));
-}
-
-// What payload__type a migrated 'string' point should carry, decided from the
-// values the target already holds for the same measurement. mqsh2influx wrote
-// 'string' for both a quoted JSON string and a bare one, so the source cannot
-// answer this; the live bridge's own history for that topic can.
-function resolvePayloadTypeFor(measurement, targetPayloadTypes) {
-    const present = targetPayloadTypes.get(measurement);
-    const strings = present === undefined
-        ? []
-        : [...present].filter(type => STRING_PAYLOAD_TYPES.has(type));
-
-    // Exactly one of the two in the target's history: that is what this
-    // publisher sends, so the migrated points get the same value.
-    if (strings.length === 1) {
-        return {value: strings[0], unsafe: false};
-    }
-
-    // No target history for the measurement, or both types present. 'raw-string'
-    // is right for the overwhelming majority — 438,417,820 raw-string against 13
-    // string in the reference database — but say so rather than imply certainty.
-    return {value: 'raw-string', unsafe: true};
-}
-
-// Values of the migration_note tag. Points needing both carry them joined by
-// '+', so a single tag key covers every combination.
-const NOTE_CORRUPTED = 'corrupted';
-const NOTE_UNSAFE_TYPE = 'unsafe_payload_type';
-
-// One entry per --source-schema. `markerField` is a field every point of that
-// schema carries, used to count points; the two transforms turn one source
-// series into the tags and fields of a v3 point.
-const SCHEMAS = {
-    'mqtt-json2influxdb': {
-        markerField: 'payload__type',
-
-        transformTags(tags) {
-            const outTags = {};
-            const seriesFields = {};
-            for (const [k, v] of Object.entries(tags)) {
-                if (RENAME_TAGS.has(k)) {
-                    outTags[RENAME_TAGS.get(k)] = v;
-                } else if (KEEP_TAGS.has(k)) {
-                    outTags[k] = v;
-                } else {
-                    // v1: a former MQTT user property stored as tag
-                    Object.assign(seriesFields, processKeyValue(v, 'userproperty.' + k));
-                }
-            }
-
-            return {outTags, seriesFields};
-        },
-
-        transformFields(row, tagKeySet) {
-            const fields = {};
-            for (const [k, v] of Object.entries(row)) {
-                if (k === 'time' || tagKeySet.has(k) || v === null || v === undefined) {
-                    continue;
-                }
-
-                if (k.startsWith('userproperty.') && !k.includes('__') && typeof v === 'string') {
-                    // v2: plain string user property field
-                    Object.assign(fields, processKeyValue(v, k));
-                } else {
-                    fields[k] = v;
-                }
-            }
-
-            return {fields, notes: []};
-        },
-    },
-
-    mqsh2influx: {
-        markerField: '__payload__type',
-
-        // Every field key this schema wrote carries a type suffix, so one that
-        // does not is corrupt rather than merely unusual
-        validateFieldKeys: true,
-
-        // On MQTT 3.1.1 a received message carries retain=true only when the
-        // broker replays it from its retained store at subscribe time, so these
-        // series are reconnect dumps: duplicates of the last known value, stamped
-        // with the reconnect time. They are not what v3's mqtt.retain records
-        // (index.js subscribes with rh: 2, nl: true, rap: true, so it is the
-        // publisher's own flag and these dumps never arrive), hence dropped.
-        skipSeries: tags => tags.retain === 'true',
-        skipReason: 'broker retained-state dumps at reconnect, which the current bridge never receives',
-
-        transformTags(tags) {
-            // Neither tag has a v3 equivalent: `retain` means something else
-            // entirely (see skipSeries) and `valid_timestamp` was debug output,
-            // so both are dropped and source series differing only in them
-            // collapse into one. mqsh2influx had no --static-tag and stored no
-            // user properties, so anything unexpected is carried over untouched
-            // rather than turned into a field.
-            const outTags = {};
-            for (const [k, v] of Object.entries(tags)) {
-                if (k !== 'retain' && k !== 'valid_timestamp') {
-                    outTags[k] = v;
-                }
-            }
-
-            return {outTags, seriesFields: {}};
-        },
-
-        transformFields(row, tagKeySet, payloadTypeOverride) {
-            const raw = {};
-            for (const [k, v] of Object.entries(row)) {
-                if (k === 'time' || tagKeySet.has(k) || v === null || v === undefined) {
-                    continue;
-                }
-
-                raw[k] = v;
-            }
-
-            // `val__*` is written both for a raw payload and for the `val` key
-            // of an object, so only __payload__type tells the two apart
-            const payloadType = raw.__payload__type;
-            delete raw.__payload__type;
-            const scalar = MQSH_SCALAR_TYPES.has(payloadType);
-
-            // Group the suffixes per value: val__type, val__string and
-            // val__number all describe the one value `val`
-            const notes = [];
-            const fields = {};
-            const values = new Map();
-            for (const [k, v] of Object.entries(raw)) {
-                if (isCorruptFieldKey(k)) {
-                    // Keep the value, but namespace it (the target schema should
-                    // only ever carry payload* fields) and mark the point, so a
-                    // corrupt key never passes silently.
-                    fields['payload.' + k] = v;
-                    notes.push(NOTE_CORRUPTED);
-                    continue;
-                }
-
-                const index = k.lastIndexOf('__');
-                const base = k.slice(0, index);
-                if (!values.has(base)) {
-                    values.set(base, {});
-                }
-
-                values.get(base)[k.slice(index)] = v;
-            }
-
-            for (const [base, suffixes] of values) {
-                const key = scalar && base === 'val' ? 'payload' : 'payload.' + base;
-                if (typeof suffixes.__string === 'string') {
-                    // The string → boolean patterns were widened right after the
-                    // fork from mqsh2influx ('okay', 'failed', 'close'), so derive
-                    // the fields from the value again rather than copying them
-                    Object.assign(fields, processKeyValue(suffixes.__string, key));
-                } else {
-                    for (const [suffix, v] of Object.entries(suffixes)) {
-                        fields[key + suffix] = v;
-                    }
-                }
-            }
-
-            // Authoritative, and set last: for a zero-byte payload val__type
-            // says 'null' while __payload__type says 'empty'
-            if (payloadType !== undefined) {
-                let outType = payloadType;
-
-                // mqsh2influx recorded 'string' whether the payload was a quoted
-                // JSON string or a bare one, because it only ever saw the parsed
-                // value. --resolve-payload-type substitutes what the target's own
-                // history says the publisher actually sends.
-                if (payloadTypeOverride !== undefined && payloadType === 'string') {
-                    // Except for one case that *is* knowable: a stored empty
-                    // string can only have come from the payload '""', since a
-                    // zero-byte payload was typed 'empty' instead. That one is a
-                    // real JSON string and keeps its type.
-                    if (values.get('val')?.__string === '') {
-                        outType = 'string';
-                    } else {
-                        outType = payloadTypeOverride.value;
-                        if (payloadTypeOverride.unsafe) {
-                            notes.push(NOTE_UNSAFE_TYPE);
-                        }
-                    }
-                }
-
-                fields.payload__type = outType;
-            }
-
-            return {fields, notes};
-        },
-    },
-};
 
 const schema = SCHEMAS[config.sourceSchema];
 
@@ -705,7 +495,7 @@ async function main() {
                 }
 
                 // Transform the tag set once per series
-                const {outTags, seriesFields} = schema.transformTags(tags);
+                const {outTags, seriesFields} = schema.transformTags(tags, KEEP_TAGS);
                 Object.assign(outTags, STATIC_TAGS);
 
                 const columns = (fieldCountByMeasurement.get(measurement) ?? 0) + tagKeys.length + 1;
