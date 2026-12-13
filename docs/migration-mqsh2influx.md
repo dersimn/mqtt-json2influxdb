@@ -128,16 +128,25 @@ them twice. If the tag sets matched, a re-migrated point would simply overwrite
 its counterpart and the overlap would not matter; they do not, so stop the
 migration where the current data begins.
 
-The cutoff is the first timestamp in the *target* database:
+The cutoff is the first timestamp in the *target* database. One query covers
+every measurement, but it answers with one row *per measurement* - a few
+thousand of them - and the cutoff is the smallest `time` across all of them, so
+reduce it in the same pipeline rather than reading the JSON:
 
     curl -sG http://localhost:8086/query \
         -u migrate:migratepassword \
         --data-urlencode "db=mydatabasename" \
         --data-urlencode "epoch=ns" \
-        --data-urlencode "q=SELECT first(payload__type) FROM /.*/"
+        --data-urlencode "q=SELECT first(payload__type) FROM /.*/" \
+      | python3 -c 'import json,sys,datetime; s=json.load(sys.stdin)["results"][0].get("series",[]); r=sorted((x["values"][0][0],x["name"]) for x in s); print(len(r),"measurements"); print("--to",r[0][0]); print("    ",datetime.datetime.fromtimestamp(r[0][0]//10**9,datetime.timezone.utc).isoformat(),r[0][1])'
 
-One query covers every measurement; the smallest `time` in the result is the
-answer. Three details make it work:
+which prints the flag to pass, the date it stands for, and where it came from:
+
+    2299 measurements
+    --to 1736184507090000000
+         2025-01-06T17:28:27+00:00 hue/maintenance/1/online
+
+Four details make this work:
 
 - `first()` is a *selector*, so each row's `time` is the real timestamp of that
   point. Aggregates such as `count()` return the start of the queried range
@@ -147,6 +156,11 @@ answer. Three details make it work:
   shows how far back the old data reaches.
 - `epoch=ns` is worth passing. `epoch=s` truncates downward, which is harmless
   for a cutoff but needlessly coarse.
+- The reduction is `python3` rather than `jq` because its integers are exact.
+  `jq -r '[.results[0].series[]|.values[0][0]]|min'` is equivalent on jq 1.7 or
+  newer; older versions parse a nanosecond timestamp as a double and silently
+  round it, those values being far past the 2^53 where doubles stop counting in
+  ones.
 
 Pass the value to `--to`, which is exclusive (`time < value`), so the first
 live point is never included:
@@ -163,8 +177,17 @@ for the whole overlap, since then every message published in that window is
 already in the new database. That is worth confirming rather than assuming, on
 a topic that publishes periodically:
 
-    SELECT count(payload__type) FROM "some/periodic/topic"
-        WHERE time >= <cutoff> GROUP BY time(1d) fill(0)
+    curl -sG http://localhost:8086/query \
+        -u migrate:migratepassword \
+        --data-urlencode "db=mydatabasename" \
+        --data-urlencode "epoch=ns" \
+        --data-urlencode 'q=SELECT count(payload__type) FROM "some/periodic/topic" WHERE time >= 1736184507090000000 GROUP BY time(1d) fill(0)' \
+      | python3 -c 'import json,sys,datetime; s=json.load(sys.stdin)["results"][0].get("series",[]); v=s[0]["values"] if s else []; z=[t for t,c in v if c==0]; print(len(v),"days,",len(z),"with no data"); [print("  ",datetime.datetime.fromtimestamp(t//10**9,datetime.timezone.utc).date()) for t in z[:20]]'
+
+`fill(0)` is what makes a missing day show up as a row at all, and the pipeline
+reports only those days - one line per gap instead of one per day:
+
+    485 days, 0 with no data
 
 Days with a zero count mean either a bridge outage - in which case the old data
 for that window deserves its own run with `--from`/`--to` - or just a quiet
@@ -180,3 +203,26 @@ overlapped by 485 days: mqsh2influx data ran from 2021-01-04 to 2026-05-05 and
 the current bridge started at 2025-01-06T17:28:27.090Z. Of 4061 source
 measurements, 2954 had data before that point; the remaining 1107 started later
 and were all reconnect-dump series that the migration skips.
+
+### Redoing an import
+
+Because `--to` stops the import where the live data begins, everything in the
+target below the cutoff came from the import and nothing else - the bridge's own
+earliest point *is* the cutoff. So an import can be removed by time range,
+without needing a tag to identify it:
+
+    influx delete --bucket mydatabasename \
+        --start 1970-01-01T00:00:00Z \
+        --stop 2025-01-06T17:28:27.090Z
+
+`--start` is inclusive and `--stop` exclusive, so the first live point survives.
+Deletes are asynchronous, so a result that still looks wrong may just be one
+that has not finished.
+
+Re-run the cutoff query afterwards: it should report the original cutoff again,
+which confirms the rollback removed exactly the import and nothing more.
+
+The trap is measuring the cutoff *while* a partial import sits in the target.
+`first()` would then report where the import starts rather than where the bridge
+starts, and feeding that back into `--to` would stop the next run almost
+immediately. Record the cutoff before the first import and keep it.
