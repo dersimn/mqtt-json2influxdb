@@ -163,9 +163,19 @@ into one weekly PR. Both are still built before merging, since the Docker
 workflow runs on every branch push — which is the only safe way to validate a
 workflow change, given the tagged-commit gotcha above.
 
-Note that `semantic-release` does not commit the version bump, so the `version`
-in package.json stays `1.0.0` in git. `--version` and the startup log line
-report that, not the Docker tag — the published v3.2.0 image prints `1.0.0`.
-The plugin that would fix this, `@semantic-release/git`, is already bundled by
-`cycjimmy/semantic-release-action` (since v4), so enabling it is a `release`
-config change in package.json and needs no `extra_plugins`.
+`semantic-release` does not commit the version bump it computes, so the repo has
+no truthful value to hold: `version` in package.json is deliberately
+`0.0.0-semantically-released`. The Docker build's "Stamp the release version"
+step writes the real one in from the tag (`needs.tags.outputs.this-version`)
+before building, so the image, `--version` and the startup log all agree. Branch
+builds have no tag, skip the step, and ship the placeholder, which reads as
+exactly what it is. Two things make that step safe: `npm ci` in the builder
+stage compares dependencies and ignores the `version` field, and this package
+defines no `version`/`preversion`/`postversion` scripts for `npm version` to
+trigger.
+
+`@semantic-release/git` would be the other route — it is already bundled by
+`cycjimmy/semantic-release-action` — but committing the bump was rejected
+deliberately: it puts a `chore(release)` commit in `master` for every release,
+and this package is `private` and not published, so the version only ever needs
+to be true inside the image.

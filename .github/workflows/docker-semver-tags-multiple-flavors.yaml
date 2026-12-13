@@ -107,6 +107,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # package.json carries 0.0.0-semantically-released on purpose: semantic-release
+      # computes the version but never commits it, so the repo has no truthful value
+      # to hold. On a tag or release build the tag *is* the version, so write it into
+      # the build context here - this is the only point where the code that ends up in
+      # the image can learn what it is. Branch builds have no version and keep the
+      # placeholder, which then shows up in `--version` as exactly what it is.
+      # `npm ci` compares dependencies, not the version field, so the builder stage is
+      # unaffected; this package also defines no version lifecycle scripts for
+      # `npm version` to trigger.
+      - name: Stamp the release version into package.json
+        if: needs.tags.outputs.this-version != ''
+        env:
+          VERSION: ${{ needs.tags.outputs.this-version }}
+        run: |
+          set -euo pipefail
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          node -p "'package.json now reports ' + require('./package.json').version"
+
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@v6
