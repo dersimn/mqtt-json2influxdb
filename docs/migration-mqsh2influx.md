@@ -14,7 +14,9 @@ is migrated by the same script, by adding `--source-schema mqsh2influx`:
             --marker-file /state/marker-mqsh.json
 
 Preparing the target database, and the options that apply to both schemas, are
-described in [Migration to the v3 Schema](migration.md).
+described in [Migration to the v3 Schema](migration.md). If both tools wrote to
+their databases for an overlapping period, decide on `--to` first - see
+[If both tools ran in parallel](#if-both-tools-ran-in-parallel).
 
 Measurement names need no change, because mqsh2influx also stored the raw topic,
 so its points land in the same measurements as the current data. The rest is a
@@ -70,3 +72,67 @@ come out identical to what the current version writes for the same message.
 
 `--keep-tag` has no effect for this schema, since mqsh2influx had no
 `--static-tag` and never stored MQTT user properties.
+
+## If both tools ran in parallel
+
+Running mqsh2influx and this bridge against the same broker for a while leaves
+both databases holding the same messages for that period, and migrating across
+it does **not** overwrite anything. Migrated points carry no tags while every
+live v3 point carries `mqtt.retain`, so the two end up in different series of
+the same measurement, both are returned, and anything that aggregates counts
+them twice. If the tag sets matched, a re-migrated point would simply overwrite
+its counterpart and the overlap would not matter; they do not, so stop the
+migration where the current data begins.
+
+The cutoff is the first timestamp in the *target* database:
+
+    curl -sG http://localhost:8086/query \
+        -u migrate:migratepassword \
+        --data-urlencode "db=mydatabasename" \
+        --data-urlencode "epoch=ns" \
+        --data-urlencode "q=SELECT first(payload__type) FROM /.*/"
+
+One query covers every measurement; the smallest `time` in the result is the
+answer. Three details make it work:
+
+- `first()` is a *selector*, so each row's `time` is the real timestamp of that
+  point. Aggregates such as `count()` return the start of the queried range
+  instead and are useless here.
+- `payload__type` is on every point this tool has ever written, so no series is
+  missed. The same query against the source database with `__payload__type`
+  shows how far back the old data reaches.
+- `epoch=ns` is worth passing. `epoch=s` truncates downward, which is harmless
+  for a cutoff but needlessly coarse.
+
+Pass the value to `--to`, which is exclusive (`time < value`), so the first
+live point is never included:
+
+    --to 1736184507090000000
+
+Use a `--marker-file` that no earlier run used, or the migration resumes from
+that run's cursor instead of starting at the beginning.
+
+### Checking that the cutoff loses nothing
+
+A single global cutoff is only safe if the current bridge really was running
+for the whole overlap, since then every message published in that window is
+already in the new database. That is worth confirming rather than assuming, on
+a topic that publishes periodically:
+
+    SELECT count(payload__type) FROM "some/periodic/topic"
+        WHERE time >= <cutoff> GROUP BY time(1d) fill(0)
+
+Days with a zero count mean either a bridge outage - in which case the old data
+for that window deserves its own run with `--from`/`--to` - or just a quiet
+topic. Check a second topic before concluding anything; a gap on one topic and
+continuous data on another is the topic being quiet, not the bridge being down.
+
+The one case a cutoff does drop is a topic that exists only as retained state
+set before the cutoff: the old data has it (as a reconnect dump) and the new
+data never will. Those series are skipped as dumps anyway, so nothing changes.
+
+For reference, in the installation this was developed against the two databases
+overlapped by 485 days: mqsh2influx data ran from 2021-01-04 to 2026-05-05 and
+the current bridge started at 2025-01-06T17:28:27.090Z. Of 4061 source
+measurements, 2954 had data before that point; the remaining 1107 started later
+and were all reconnect-dump series that the migration skips.

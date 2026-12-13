@@ -97,7 +97,15 @@ Three invariants worth knowing:
   publisher's own flag and those dumps never arrive. The migration therefore
   skips those series and writes no `mqtt.retain` at all for that schema. Do not
   "fix" this by renaming the tag: it would put the migrated history in a
-  different series than the live data for the same topic.
+  different series than the live data for the same topic. That separation has an
+  operational consequence worth knowing before advising on a migration: because
+  the tag sets differ, re-migrating a period the live bridge already covered
+  does *not* overwrite anything, it adds a parallel series that double-counts
+  under aggregation. Where both tools ran in parallel the migration has to be
+  stopped with `--to`, which is exclusive; `SELECT first(payload__type) FROM
+  /.*/` against the target yields the cutoff in one query, because `first()` is
+  a selector and so reports each point's real timestamp. See the "If both tools
+  ran in parallel" section of `docs/migration-mqsh2influx.md`.
 
 ## ESM and tooling constraints
 
