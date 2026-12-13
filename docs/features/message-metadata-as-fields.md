@@ -85,5 +85,5 @@ them is `mqtt.url` present against absent - v1 data from before `$BROKER_URL`
 existed. Since `url` should stay a tag, the fix is to backfill it while
 migrating rather than to demote it. A v3 -> v4 migration could do both in one
 pass, which is the main argument for doing the two together rather than
-separately. The same goes for [a `meta.writer` tag](provenance-tag.md), which
+separately. The same goes for [a `meta.origin` tag](provenance-tag.md), which
 also only works if the existing history is rewritten to carry it.
