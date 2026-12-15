@@ -18,7 +18,7 @@ import {
     isCorruptFieldKey,
     resolvePayloadTypeFor,
     NOTE_CORRUPTED,
-    NOTE_UNSAFE_TYPE,
+    NOTE_UNDETERMINED_TYPE,
 } from '../lib/migration-schemas.js';
 
 const mqsh = SCHEMAS.mqsh2influx;
@@ -81,25 +81,25 @@ describe('mqsh2influx → v3: round trip against the live bridge', () => {
             // A bare string: v3 calls it raw-string, mqsh2influx could not
             in: 'foo',
             stored: {'val__type': 'string', 'val__string': 'foo', '__payload__type': 'string'},
-            override: {value: 'raw-string', unsafe: false},
+            override: {value: 'raw-string', undetermined: false},
         },
         {
             // V3 widened the boolean patterns after the fork, so the migration
             // re-derives them from the stored string instead of copying
             in: 'okay',
             stored: {'val__type': 'string', 'val__string': 'okay', '__payload__type': 'string'},
-            override: {value: 'raw-string', unsafe: false},
+            override: {value: 'raw-string', undetermined: false},
         },
         {
             in: 'failed',
             stored: {'val__type': 'string', 'val__string': 'failed', '__payload__type': 'string'},
-            override: {value: 'raw-string', unsafe: false},
+            override: {value: 'raw-string', undetermined: false},
         },
         {
             // The one string case decidable without a reference
             in: '""',
             stored: {'val__type': 'string', 'val__string': '', '__payload__type': 'string'},
-            override: {value: 'raw-string', unsafe: false},
+            override: {value: 'raw-string', undetermined: false},
         },
         {
             in: '{"a":null}',
@@ -160,20 +160,36 @@ describe('mqsh2influx → v3: the payload type decision', () => {
     });
 
     it('substitutes a decisive override without a note', () => {
-        const {fields, notes} = migrate(mqsh, storedString, {override: {value: 'raw-string', unsafe: false}});
+        const {fields, notes} = migrate(mqsh, storedString, {override: {value: 'raw-string', undetermined: false}});
         assert.equal(fields.payload__type, 'raw-string');
         assert.deepStrictEqual(notes, []);
     });
 
-    it('marks an undecided override', () => {
-        const {fields, notes} = migrate(mqsh, storedString, {override: {value: 'raw-string', unsafe: true}});
-        assert.equal(fields.payload__type, 'raw-string');
-        assert.deepStrictEqual(notes, [NOTE_UNSAFE_TYPE]);
+    it('omits payload__type entirely when nothing decides it', () => {
+        const {fields, notes} = migrate(mqsh, storedString, {override: {value: undefined, undetermined: true}});
+        assert.ok(!('payload__type' in fields), 'no guessed type may be written');
+        assert.deepStrictEqual(notes, [NOTE_UNDETERMINED_TYPE]);
+    });
+
+    it('keeps the value itself when the type is undetermined', () => {
+        // The point still has to carry its payload, or the migration loses data
+        const {fields} = migrate(mqsh, storedString, {override: {value: undefined, undetermined: true}});
+        assert.equal(fields.payload__string, 'foo');
+        assert.ok(Object.keys(fields).length > 0, 'a point with no fields cannot be written');
+    });
+
+    it('re-derives the other typed fields even when the type is undetermined', () => {
+        const stored = {'val__type': 'string', 'val__string': 'okay', '__payload__type': 'string'};
+        const {fields} = migrate(mqsh, stored, {override: {value: undefined, undetermined: true}});
+        assert.ok(!('payload__type' in fields));
+        assert.equal(fields.payload__string, 'okay');
+        assert.equal(fields.payload__boolean, true);
+        assert.equal(fields.payload__number, 1);
     });
 
     it('leaves an empty stored string as "string" even when told otherwise', () => {
         const stored = {'val__type': 'string', 'val__string': '', '__payload__type': 'string'};
-        const {fields, notes} = migrate(mqsh, stored, {override: {value: 'raw-string', unsafe: true}});
+        const {fields, notes} = migrate(mqsh, stored, {override: {value: undefined, undetermined: true}});
         assert.equal(fields.payload__type, 'string');
         assert.equal(fields.payload__string, '');
         assert.deepStrictEqual(notes, [], 'a decidable case must not be flagged');
@@ -181,8 +197,8 @@ describe('mqsh2influx → v3: the payload type decision', () => {
 
     it('never touches a non-string payload type', () => {
         for (const type of ['number', 'boolean', 'object', 'array', 'null', 'empty']) {
-            const {fields} = migrate(mqsh, {'__payload__type': type}, {override: {value: 'raw-string', unsafe: true}});
-            assert.equal(fields.payload__type, type);
+            const {fields} = migrate(mqsh, {'__payload__type': type}, {override: {value: undefined, undetermined: true}});
+            assert.equal(fields.payload__type, type, `${type} must survive an undetermined override`);
         }
     });
 });
@@ -356,21 +372,24 @@ describe('resolvePayloadTypeFor', () => {
     ]);
 
     const expectations = [
-        ['only-raw', {value: 'raw-string', unsafe: false}],
-        ['only-quoted', {value: 'string', unsafe: false}],
-        ['raw-plus-others', {value: 'raw-string', unsafe: false}],
-        ['both', {value: 'raw-string', unsafe: true}],
-        ['no-strings', {value: 'raw-string', unsafe: true}],
-        ['absent-from-target', {value: 'raw-string', unsafe: true}],
+        ['only-raw', {value: 'raw-string', undetermined: false}],
+        ['only-quoted', {value: 'string', undetermined: false}],
+        ['raw-plus-others', {value: 'raw-string', undetermined: false}],
+        ['both', {value: undefined, undetermined: true}],
+        ['no-strings', {value: undefined, undetermined: true}],
+        ['absent-from-target', {value: undefined, undetermined: true}],
     ];
 
     for (const [measurement, expected] of expectations) {
-        it(`${measurement} → ${expected.value}${expected.unsafe ? ' (unsafe)' : ''}`, () => {
+        it(`${measurement} → ${expected.undetermined ? 'undetermined' : expected.value}`, () => {
             assert.deepStrictEqual(resolvePayloadTypeFor(measurement, target), expected);
         });
     }
 
-    it('falls back to raw-string on an empty reference', () => {
-        assert.deepStrictEqual(resolvePayloadTypeFor('anything', new Map()), {value: 'raw-string', unsafe: true});
+    it('decides nothing from an empty reference', () => {
+        assert.deepStrictEqual(
+            resolvePayloadTypeFor('anything', new Map()),
+            {value: undefined, undetermined: true},
+        );
     });
 });

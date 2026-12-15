@@ -36,9 +36,16 @@
 //   --resolve-payload-type decides per measurement from the payload__type
 //   values the target (or --resolve-url) already holds for that topic: exactly
 //   one of the two in its history means the publisher sends that, so the
-//   migrated points get it too. No history, or both present, falls back to
-//   'raw-string' and marks the point migration_note=unsafe_payload_type rather
-//   than implying the value is known.
+//   migrated points get it too. No history, or both present, means the type is
+//   simply not known: those points are written without a payload__type at all
+//   and marked migration_note=undetermined_payload_type. 'raw-string' would be
+//   right for the overwhelming majority, but a guess stored as a field value
+//   cannot afterwards be told from one that was known — and would be taken as
+//   evidence by a later --resolve-payload-type run against this database.
+//   Note the consequence for counting: payload__type is the field every other
+//   point carries, so a plain "count all points" query misses these. Count
+//   migration_note='undetermined_payload_type' separately, or count a payload
+//   field instead.
 //   One case needs no reference and keeps 'string': a stored empty string can
 //   only have come from the payload '""', since a zero-byte payload was typed
 //   'empty' instead.
@@ -116,7 +123,7 @@ const config = yargs(hideBin(process.argv))
     .describe('source-schema', 'tool that wrote the source database').choices('source-schema', SOURCE_SCHEMAS)
     .describe('keep-tag', 'tag key that must stay an InfluxDB tag; repeat for every key you ever passed via --static-tag (mqtt-json2influxdb schema only)').array('keep-tag')
     .describe('static-tag', 'constant tag attached to every migrated point, e.g. --static-tag.imported=mqsh2influx. Part of the series key, so it cannot be corrected afterwards. Unlike --keep-tag, which preserves a tag the source already carries')
-    .describe('resolve-payload-type', 'mqsh2influx only: decide string vs raw-string per measurement from the payload__type values the target already holds, rather than copying the source value (which recorded "string" for both). Measurements the target cannot decide get raw-string plus migration_note=unsafe_payload_type').boolean('resolve-payload-type')
+    .describe('resolve-payload-type', 'mqsh2influx only: decide string vs raw-string per measurement from the payload__type values the target already holds, rather than copying the source value (which recorded "string" for both). Measurements the target cannot decide get no payload__type at all, plus migration_note=undetermined_payload_type').boolean('resolve-payload-type')
     .describe('resolve-scope-tag', 'restricts the --resolve-payload-type lookup to target series carrying this tag, e.g. --resolve-scope-tag.mqtt.url=mqtt://broker:1883. Use it when the target holds more than one broker under the same topic names')
     .describe('resolve-url', 'database the --resolve-payload-type lookup reads, when that is not the target itself — needed when migrating into a fresh database, which holds no v3 history to decide from. Read-only').string('resolve-url')
     .describe('chunk-size', 'points per read/write batch')
@@ -258,6 +265,10 @@ const markerConfig = {
     resolvePayloadType: config.resolvePayloadType,
     resolveScopeTag: RESOLVE_SCOPE_TAGS,
     resolveUrl: config.resolveUrl ?? null,
+    // Bumped when the written tag or field set changes for the same options, so
+    // a marker file from an older build refuses to resume instead of continuing
+    // an import under rules that no longer match the part already written
+    tagFormat: 2,
 };
 
 function loadMarker() {
@@ -547,6 +558,7 @@ async function main() {
     }
 
     let migrated = 0;
+    let fieldlessPoints = 0;
     let measurementPoints = 0;
     let lastLog = Date.now();
 
@@ -589,7 +601,15 @@ async function main() {
                     };
                 });
 
-                await target.writePoints(points, {precision: 'n'});
+                // A point needs at least one field or the line protocol is
+                // invalid and InfluxDB rejects the whole batch. Dropping
+                // payload__type can empty a row that carried nothing else —
+                // only reachable from damaged source data, but a single such
+                // row would otherwise cost every point written alongside it.
+                const writable = points.filter(point => Object.keys(point.fields).length > 0);
+                fieldlessPoints += points.length - writable.length;
+
+                await target.writePoints(writable, {precision: 'n'});
                 migrated += rows.length;
                 measurementPoints += rows.length;
                 bar?.increment(rows.length, {measurement: item.measurement});
@@ -642,6 +662,10 @@ async function main() {
 
     if (corruptFieldKeys.length > 0 && !noteCounts.has(NOTE_CORRUPTED)) {
         console.error('note: no point carried a corrupt key — they exist only in the index, their points already deleted');
+    }
+
+    if (fieldlessPoints > 0) {
+        console.error(`warning: ${fieldlessPoints} point(s) had no field left to write and were skipped`);
     }
 }
 

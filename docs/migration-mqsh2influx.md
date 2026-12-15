@@ -96,9 +96,26 @@ holds for that topic:
 
 - exactly one of `string` / `raw-string` in the target's history: the publisher
   sends that, so the migrated points get the same value;
-- no history for the measurement, or both values present: fall back to
-  `raw-string` and tag the point `migration_note=unsafe_payload_type`, so the
-  guess is visible rather than implied.
+- no history for the measurement, or both values present: the type is not
+  known, so the point is written **without a `payload__type` field at all** and
+  tagged `migration_note=undetermined_payload_type`.
+
+`raw-string` would be right for the overwhelming majority of those points, but a
+guess stored as a field value cannot afterwards be told apart from one that was
+known — and a later `--resolve-payload-type` run against this database would
+read it back as evidence. The payload itself is still written, in
+`payload__string` and the derived `payload__number` / `payload__boolean`; only
+the type label is left off.
+
+This is the one case where a migrated point does not carry `payload__type`, so
+it is the one case where `SELECT count("payload__type") FROM /.*/` undercounts.
+To count those points, count the tag instead:
+
+    SELECT count("payload__string") FROM /.*/ WHERE "migration_note" = 'undetermined_payload_type'
+
+and to fill the type in later, once there is something to decide from, write
+`payload__type` onto the same series and timestamps: fields are not part of the
+series key, so adding one does not create a parallel series.
 
 One case needs no reference at all and always keeps `string`: a stored *empty*
 string can only have come from the payload `""`, because a zero-byte payload was
