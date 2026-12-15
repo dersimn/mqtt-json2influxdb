@@ -53,7 +53,15 @@ Mosquitto, InfluxDB v1/v2, Grafana and a simulation-data generator.
   v1/v2 data) or `mqsh2influx` (the predecessor). Each entry supplies a
   `markerField` for counting plus `transformTags`/`transformFields`, and
   optionally `skipSeries`; adding a layout means adding an entry, not branching
-  inside the loops. `--static-tag` mirrors the bridge's own option and writes a
+  inside the loops. The resolve options are refused outright where they would do nothing: with a
+  schema whose `resolvesPayloadType` is unset (the v3 layout, whose
+  `payload__type` is already unambiguous), and for `--resolve-scope-tag` /
+  `--resolve-url` without the flag they narrow. The capability sits on the
+  schema entry rather than in a branch naming schemas, and the check is worth
+  having because the probe it guards is two counted queries over every
+  measurement in the reference — minutes against the real estate — whose result
+  would then be discarded.
+    `--static-tag` mirrors the bridge's own option and writes a
   constant tag onto every migrated point; it is recommended for `mqsh2influx`
   (whose points already form their own series, so the tag only names that split
   and makes the import removable with a single tag-equality `DELETE`) and wrong

@@ -204,6 +204,28 @@ const RESOLVE_SCOPE_TAGS = parseTagOption(config.resolveScopeTag, 'resolve-scope
 
 const schema = SCHEMAS[config.sourceSchema];
 
+// Reject option combinations that would silently do nothing. The resolve
+// options all feed one lookup, and that lookup costs two counted queries over
+// every measurement in the reference — minutes against a large database — so
+// running it for a schema that ignores the result, or without the flag that
+// consumes it, is worth an error rather than a shrug.
+function refuse(message) {
+    console.error(message);
+    process.exit(1);
+}
+
+if (config.resolvePayloadTypeFromTargetDb && !schema.resolvesPayloadType) {
+    refuse(`--resolve-payload-type-from-target-db does not apply to --source-schema ${config.sourceSchema}: `
+        + 'its payload__type is already unambiguous, so there is nothing to resolve');
+}
+
+for (const [option, value] of [['resolve-scope-tag', config.resolveScopeTag], ['resolve-url', config.resolveUrl]]) {
+    if (value !== undefined && !config.resolvePayloadTypeFromTargetDb) {
+        refuse(`--${option} only narrows the --resolve-payload-type-from-target-db lookup, `
+            + 'which is not enabled — pass --resolve-payload-type-from-target-db, or drop this option');
+    }
+}
+
 // The DSN-string constructor cannot carry pool options, so parse the url ourselves
 function influxFromUrl(value, requestTimeout) {
     const u = new URL(value);
