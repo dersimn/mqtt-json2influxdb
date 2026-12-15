@@ -75,51 +75,94 @@ the old data is missing.
 mqsh2influx only ever saw the *parsed* payload, so it recorded
 `__payload__type = "string"` both for a quoted JSON string (`"x"`) and for a bare
 one (`x`). v3 tells those apart as `string` and `raw-string`. The source cannot
-answer which it was, so copying the value over verbatim mislabels whichever case
-was more common - and in real data that is not close:
+answer which it was, and copying the value over verbatim would mislabel
+whichever case was more common - which in real data is not close:
 
 | database | `payload__type` | measurements | points |
 | --- | --- | ---: | ---: |
 | `mqtt-json` (v3) | `raw-string` | 876 | 438,417,820 |
 | `mqtt-json` (v3) | `string` | 1 | 13 |
-| `smarthome` (mqsh) | `string` (would all be copied as-is) | 1530 | 203,111,045 |
+| `smarthome` (mqsh) | `string` (ambiguous: either case) | 1530 | 203,111,045 |
 
 All 13 of the v3 `string` points are the payload `""` from a single publisher.
-Copying the source value therefore makes `payload__type = "string"` mean "quoted
-JSON string" on one side of the cutoff and "any string payload" on the other, so
-a dashboard filtering on `raw-string` silently drops the whole migrated era.
+Copying the source value would therefore make `payload__type = "string"` mean
+"quoted JSON string" on one side of the cutoff and "any string payload" on the
+other, so a dashboard filtering on `raw-string` would silently drop the whole
+migrated era.
+
+So the source value is **never copied through**. The type is established in
+three steps, and a point that reaches the end of them is written with no
+`payload__type` at all, tagged `migration_note=undetermined_payload_type`.
+
+### 1. Proof from the stored value — always, no options needed
+
+mqsh2influx stored the *parsed* payload and fell back to the raw text only where
+`JSON.parse` threw. So a stored string `S` arrived either as the quoted payload
+`"S"`, or as the bare payload `S` with `JSON.parse(S)` throwing. Where
+`JSON.parse(S)` **succeeds**, the second is impossible — that payload would have
+been stored as whatever it parsed to, not as the text `S` — which leaves the
+quoted form, a real JSON string.
+
+So these are provably `string`, with no reference database involved:
+
+| stored value | why |
+| --- | --- |
+| `42`, `-3.5`, `1e309` | a bare payload would have been stored as a number |
+| `true`, `false`, `null` | likewise, as a boolean or null |
+| `{"a":1}`, `[1,2]`, `{}` | likewise, as an object or array |
+| `"foo"` | likewise, as the string `foo` |
+| *(empty)* | a zero-byte payload was typed `empty` instead |
+
+And these cannot be decided from the value alone, because `JSON.parse` throws on
+them and both origins stay possible: `foo`, `okay`, `4 2`, `0x10`, `+42`,
+`undefined`, `{a:1}`, a single space.
+
+### 2. The target's own history — only with the flag
 
     --resolve-payload-type-from-target-db
 
-decides it per measurement from the `payload__type` values the target already
-holds for that topic:
+looks at the `payload__type` values the target already holds for that same
+topic. Exactly one of `string` / `raw-string` in its history means the publisher
+sends that, so the migrated points get it too. This is evidence rather than
+proof, so step 1 outranks it where the two disagree.
 
-- exactly one of `string` / `raw-string` in the target's history: the publisher
-  sends that, so the migrated points get the same value;
-- no history for the measurement, or both values present: the type is not
-  known, so the point is written **without a `payload__type` field at all** and
-  tagged `migration_note=undetermined_payload_type`.
+### 3. Otherwise, no type at all
 
-`raw-string` would be right for the overwhelming majority of those points, but a
-guess stored as a field value cannot afterwards be told apart from one that was
-known — and a later `--resolve-payload-type-from-target-db` run against this database would
+`raw-string` would be right for the overwhelming majority, but a guess stored as
+a field value cannot afterwards be told apart from one that was known — and a
+later `--resolve-payload-type-from-target-db` run against this database would
 read it back as evidence. The payload itself is still written, in
 `payload__string` and the derived `payload__number` / `payload__boolean`; only
 the type label is left off.
 
+**Without the flag, step 2 is skipped, and on this estate that leaves almost
+everything undetermined.** Step 1 only ever fires on payloads that arrived as
+quoted JSON, and this estate has essentially none: three sampled hours spread
+across 2023, 2024 and 2025 hold 6448 string-typed points between them, of which
+**0 are provable from the value alone**. They are bare strings throughout — ISO
+timestamps, `del`, device states. The v3 side says the same thing from the other
+direction: 13 `string` points against 438,417,820 `raw-string`.
+
+So in practice the flag is not an optimisation here, it is the difference
+between a typed import and an untyped one. Without it roughly 203 million points
+would be written with no `payload__type` and — because `migration_note` is a tag
+and tags are part of the series key — in their own series alongside the typed
+ones for the same topic. With it, against a populated reference, the undetermined
+set was exactly zero over the verified hour.
+
+Step 1 still earns its place: it is what keeps the `""` publisher correct
+without consulting anything, and it is the only step that stays right if the
+reference is wrong.
+
 This is the one case where a migrated point does not carry `payload__type`, so
 it is the one case where `SELECT count("payload__type") FROM /.*/` undercounts.
-To count those points, count the tag instead:
+To count those points, count a payload field filtered on the tag:
 
     SELECT count("payload__string") FROM /.*/ WHERE "migration_note" = 'undetermined_payload_type'
 
-and to fill the type in later, once there is something to decide from, write
+To fill the type in later, once there is something to decide from, write
 `payload__type` onto the same series and timestamps: fields are not part of the
 series key, so adding one does not create a parallel series.
-
-One case needs no reference at all and always keeps `string`: a stored *empty*
-string can only have come from the payload `""`, because a zero-byte payload was
-typed `empty` instead.
 
 When the target is a fresh database it holds no history to decide from, so point
 the lookup at the live one instead - it is read-only:
@@ -185,9 +228,9 @@ as a field named `payload__nu-ber`.
 
 The old data is close to what the current bridge writes, but not identical:
 `mqtt.retain`, `mqtt.qos`, `mqtt.dup` and `mqtt.url` are missing entirely, and
-without `--resolve-payload-type-from-target-db` the payload type of an unquoted string stays
-`string` instead of `raw-string`. Adding a constant tag records where a point
-came from:
+without `--resolve-payload-type-from-target-db` an unquoted string gets no
+`payload__type` at all rather than `raw-string`. Adding a constant tag records
+where a point came from:
 
     --static-tag.imported=mqsh2influx
 

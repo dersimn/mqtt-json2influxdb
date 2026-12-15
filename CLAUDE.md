@@ -68,14 +68,26 @@ Mosquitto, InfluxDB v1/v2, Grafana and a simulation-data generator.
   copying it mislabels 203,111,045 points — the live estate splits 438,417,820
   `raw-string` against 13 `string`, and all 13 are the payload `""` from one
   publisher. It decides per measurement from the `payload__type` the *target*
-  already holds for that topic. Where the target cannot decide, the point is
+  already holds for that topic. The source value is never copied either way.
+  The type is settled in three steps: a proof from the stored value needing no
+  reference (if `JSON.parse` of the stored string *succeeds*, a bare payload
+  would have been stored as whatever it parsed to, so it must have arrived
+  quoted — `42`, `true`, `{"a":1}` are provably `string`; a stored empty string
+  likewise, a zero-byte payload having been typed `empty`), then the flag's
+  per-measurement lookup, then nothing. Step one outranks the lookup, being
+  proof rather than evidence. Where none of them settles it, the point is
   written with *no* `payload__type` at all plus
   `migration_note=undetermined_payload_type` — `raw-string` would be right for
   almost all of them, but a guess stored as a field reads exactly like a known
   value afterwards and a later resolve run against that database would take it
   as evidence. That is the sole exception to the "every point carries
   `payload__type`" invariant below, so a plain count misses those points; count
-  `payload__string` filtered on the tag instead. It also means a row can end up
+  `payload__string` filtered on the tag instead. Note what this costs without
+  the flag: step one only fires on payloads that arrived as quoted JSON, and the
+  estate has effectively none — three sampled hours across 2023-2025 hold 6448
+  string-typed points, 0 of them provable. So without the flag ~203M points get
+  no type at all, each in its own series since `migration_note` is a tag. The
+  flag is not an optimisation here, it is what makes the import typed. It also means a row can end up
   with no field at all, which the write loop filters out and counts, since one
   field-less point would make InfluxDB reject the whole batch. The lookup
   is two counted queries, one per string type: `SELECT DISTINCT(payload__type)`

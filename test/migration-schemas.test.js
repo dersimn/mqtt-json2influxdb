@@ -17,6 +17,7 @@ import {
     DEFAULT_KEEP_TAGS,
     isCorruptFieldKey,
     resolvePayloadTypeFor,
+    recoverStringPayloadType,
     NOTE_CORRUPTED,
     NOTE_UNDETERMINED_TYPE,
 } from '../lib/migration-schemas.js';
@@ -96,10 +97,30 @@ describe('mqsh2influx → v3: round trip against the live bridge', () => {
             override: {value: 'raw-string', undetermined: false},
         },
         {
-            // The one string case decidable without a reference
+            // Decidable without a reference: a zero-byte payload was typed
+            // 'empty', so a stored empty string came from the payload '""'
             in: '""',
             stored: {'val__type': 'string', 'val__string': '', '__payload__type': 'string'},
-            override: {value: 'raw-string', undetermined: false},
+        },
+        {
+            // Decidable without a reference: a bare 42 would have been stored
+            // as a number, so the payload must have been the quoted form
+            in: '"42"',
+            stored: {
+                'val__type': 'string', 'val__string': '42', 'val__number': 42, '__payload__type': 'string',
+            },
+        },
+        {
+            in: '"true"',
+            stored: {
+                'val__type': 'string', 'val__string': 'true',
+                'val__boolean': true, 'val__number': 1, '__payload__type': 'string',
+            },
+        },
+        {
+            // A JSON document inside a JSON string: still provably a string
+            in: '"{\\"a\\":1}"',
+            stored: {'val__type': 'string', 'val__string': '{"a":1}', '__payload__type': 'string'},
         },
         {
             in: '{"a":null}',
@@ -153,9 +174,31 @@ describe('mqsh2influx → v3: round trip against the live bridge', () => {
 describe('mqsh2influx → v3: the payload type decision', () => {
     const storedString = {'val__type': 'string', 'val__string': 'foo', '__payload__type': 'string'};
 
-    it('copies the source value when no override is given', () => {
+    it('writes no type when nothing decides it, with or without the flag', () => {
+        // Without --resolve-payload-type-from-target-db there is no reference at
+        // all, and 'foo' is not recoverable from the stored value: copying the
+        // source's 'string' through would assert something unknowable
         const {fields, notes} = migrate(mqsh, storedString);
+        assert.ok(!('payload__type' in fields));
+        assert.equal(fields.payload__string, 'foo');
+        assert.deepStrictEqual(notes, [NOTE_UNDETERMINED_TYPE]);
+    });
+
+    it('recovers a provable type without any reference', () => {
+        const stored = {
+            'val__type': 'string', 'val__string': '42', 'val__number': 42, '__payload__type': 'string',
+        };
+        const {fields, notes} = migrate(mqsh, stored);
         assert.equal(fields.payload__type, 'string');
+        assert.deepStrictEqual(notes, []);
+    });
+
+    it('prefers the proof over a reference that disagrees', () => {
+        const stored = {
+            'val__type': 'string', 'val__string': '42', 'val__number': 42, '__payload__type': 'string',
+        };
+        const {fields, notes} = migrate(mqsh, stored, {override: {value: 'raw-string', undetermined: false}});
+        assert.equal(fields.payload__type, 'string', 'a proof outranks the topic history');
         assert.deepStrictEqual(notes, []);
     });
 
@@ -360,6 +403,48 @@ describe('mqtt-json2influxdb → v3', () => {
         );
         assert.deepStrictEqual(fields, {'payload__type': 'number', 'payload__number': 1});
     });
+});
+
+describe('recoverStringPayloadType', () => {
+    // Provable: a bare payload of this text would have parsed to something else,
+    // so it must have arrived quoted
+    const provable = ['42',
+        '-3.5',
+        '1e309',
+        'true',
+        'false',
+        'null',
+        '{"a":1}',
+        '[1,2]',
+        '"foo"',
+        '{}',
+        '[]',
+        ''];
+    // Ambiguous: JSON.parse throws on these, so the payload could have been
+    // either the bare text or its quoted form
+    const ambiguous = ['foo',
+        'okay',
+        'failed',
+        ' ',
+        '4 2',
+        '{a:1}',
+        '0x10',
+        '+42',
+        '1,5',
+        'undefined',
+        'NaN'];
+
+    for (const stored of provable) {
+        it(`${JSON.stringify(stored)} is provably a JSON string`, () => {
+            assert.equal(recoverStringPayloadType(stored), 'string');
+        });
+    }
+
+    for (const stored of ambiguous) {
+        it(`${JSON.stringify(stored)} cannot be decided from the value alone`, () => {
+            assert.equal(recoverStringPayloadType(stored), undefined);
+        });
+    }
 });
 
 describe('resolvePayloadTypeFor', () => {

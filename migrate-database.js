@@ -24,7 +24,7 @@
 //   again rather than copied, because the string → boolean patterns were
 //   widened right after the fork.
 //
-// The string / raw-string problem, and --resolve-payload-type-from-target-db:
+// The string / raw-string problem:
 //   mqsh2influx only ever saw the *parsed* payload, so it recorded
 //   __payload__type = 'string' both for a quoted JSON string ("x") and for a
 //   bare one (x). v3 distinguishes them — 'string' and 'raw-string' — and
@@ -33,22 +33,38 @@
 //   raw-string points against 13 string ones, and all 13 are the payload '""'
 //   from one publisher. Mislabelling would make payload__type answer the same
 //   query differently on either side of the migration cutoff.
-//   --resolve-payload-type-from-target-db decides per measurement from the payload__type
-//   values the target (or --resolve-url) already holds for that topic: exactly
-//   one of the two in its history means the publisher sends that, so the
-//   migrated points get it too. No history, or both present, means the type is
-//   simply not known: those points are written without a payload__type at all
-//   and marked migration_note=undetermined_payload_type. 'raw-string' would be
-//   right for the overwhelming majority, but a guess stored as a field value
-//   cannot afterwards be told from one that was known — and would be taken as
-//   evidence by a later --resolve-payload-type-from-target-db run against this database.
+//   So the source value is never copied. The type is established in this
+//   order, and a point that reaches the end of it is written with no
+//   payload__type at all plus migration_note=undetermined_payload_type:
+//
+//   1. Proof from the stored value, needing no reference. mqsh2influx stored
+//      the parsed payload and fell back to the raw text only where JSON.parse
+//      threw, so a stored string S came either from the quoted payload '"S"'
+//      or from the bare payload S with JSON.parse(S) throwing. Where
+//      JSON.parse(S) *succeeds* the latter is impossible — that payload would
+//      have been stored as whatever it parsed to — leaving the quoted form, a
+//      real JSON string. So '42', 'true', '{"a":1}' and friends are provably
+//      'string'. A stored empty string is the same conclusion by a different
+//      route: a zero-byte payload was typed 'empty', so '' can only have come
+//      from the payload '""'.
+//   2. --resolve-payload-type-from-target-db, when given: the payload__type
+//      values the target (or --resolve-url) already holds for that same topic.
+//      Exactly one of the two in its history means the publisher sends that.
+//      This is evidence, not proof, so step 1 outranks it.
+//   3. Nothing left. 'raw-string' would be right for the overwhelming
+//      majority, but a guess stored as a field value cannot afterwards be told
+//      from one that was known — and would be read back as evidence by a later
+//      --resolve-payload-type-from-target-db run against this database.
+//
+//   Without the flag only step 1 applies, so every bare string is
+//   undetermined. That is honest but costly at scale: on the reference estate
+//   it would leave ~203 million points untyped and in their own series, the
+//   migration_note tag being part of the series key. Passing the flag with a
+//   populated reference is what keeps that set near zero.
 //   Note the consequence for counting: payload__type is the field every other
-//   point carries, so a plain "count all points" query misses these. Count
-//   migration_note='undetermined_payload_type' separately, or count a payload
-//   field instead.
-//   One case needs no reference and keeps 'string': a stored empty string can
-//   only have come from the payload '""', since a zero-byte payload was typed
-//   'empty' instead.
+//   point carries, so a plain "count all points" query misses the undetermined
+//   ones. Count migration_note='undetermined_payload_type' separately, or
+//   count a payload field instead.
 //   Verified against an hour where both tools ran in parallel — 2584 source
 //   points typed 'string' became 2584 'raw-string', matching the live bridge's
 //   own 2584 for the same hour across the same 47 measurements, with no
@@ -123,7 +139,7 @@ const config = yargs(hideBin(process.argv))
     .describe('source-schema', 'tool that wrote the source database').choices('source-schema', SOURCE_SCHEMAS)
     .describe('keep-tag', 'tag key that must stay an InfluxDB tag; repeat for every key you ever passed via --static-tag (mqtt-json2influxdb schema only)').array('keep-tag')
     .describe('static-tag', 'constant tag attached to every migrated point, e.g. --static-tag.imported=mqsh2influx. Part of the series key, so it cannot be corrected afterwards. Unlike --keep-tag, which preserves a tag the source already carries')
-    .describe('resolve-payload-type-from-target-db', 'mqsh2influx only: decide string vs raw-string per measurement from the payload__type values the target already holds, rather than copying the source value (which recorded "string" for both). Measurements the target cannot decide get no payload__type at all, plus migration_note=undetermined_payload_type').boolean('resolve-payload-type-from-target-db')
+    .describe('resolve-payload-type-from-target-db', 'mqsh2influx only: for string payloads whose type cannot be proved from the stored value, decide string vs raw-string per measurement from the payload__type values the target already holds for that topic. The source value is never copied either way — it recorded "string" for both. Points left undecided get no payload__type at all, plus migration_note=undetermined_payload_type; without this flag that is every bare string').boolean('resolve-payload-type-from-target-db')
     .describe('resolve-scope-tag', 'restricts the --resolve-payload-type-from-target-db lookup to target series carrying this tag, e.g. --resolve-scope-tag.mqtt.url=mqtt://broker:1883. Use it when the target holds more than one broker under the same topic names')
     .describe('resolve-url', 'database the --resolve-payload-type-from-target-db lookup reads, when that is not the target itself — needed when migrating into a fresh database, which holds no v3 history to decide from. Read-only').string('resolve-url')
     .describe('chunk-size', 'points per read/write batch')
