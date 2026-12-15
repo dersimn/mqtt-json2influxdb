@@ -70,7 +70,7 @@ string -> boolean patterns were widened right after the fork from mqsh2influx:
 `okay`, `failed` and `close` now produce the `__boolean`/`__number` fields that
 the old data is missing.
 
-## The payload type of a string, and `--resolve-payload-type`
+## The payload type of a string, and `--resolve-payload-type-from-target-db`
 
 mqsh2influx only ever saw the *parsed* payload, so it recorded
 `__payload__type = "string"` both for a quoted JSON string (`"x"`) and for a bare
@@ -89,7 +89,7 @@ Copying the source value therefore makes `payload__type = "string"` mean "quoted
 JSON string" on one side of the cutoff and "any string payload" on the other, so
 a dashboard filtering on `raw-string` silently drops the whole migrated era.
 
-    --resolve-payload-type
+    --resolve-payload-type-from-target-db
 
 decides it per measurement from the `payload__type` values the target already
 holds for that topic:
@@ -102,7 +102,7 @@ holds for that topic:
 
 `raw-string` would be right for the overwhelming majority of those points, but a
 guess stored as a field value cannot afterwards be told apart from one that was
-known — and a later `--resolve-payload-type` run against this database would
+known — and a later `--resolve-payload-type-from-target-db` run against this database would
 read it back as evidence. The payload itself is still written, in
 `payload__string` and the derived `payload__number` / `payload__boolean`; only
 the type label is left off.
@@ -185,7 +185,7 @@ as a field named `payload__nu-ber`.
 
 The old data is close to what the current bridge writes, but not identical:
 `mqtt.retain`, `mqtt.qos`, `mqtt.dup` and `mqtt.url` are missing entirely, and
-without `--resolve-payload-type` the payload type of an unquoted string stays
+without `--resolve-payload-type-from-target-db` the payload type of an unquoted string stays
 `string` instead of `raw-string`. Adding a constant tag records where a point
 came from:
 

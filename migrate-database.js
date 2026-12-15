@@ -24,7 +24,7 @@
 //   again rather than copied, because the string → boolean patterns were
 //   widened right after the fork.
 //
-// The string / raw-string problem, and --resolve-payload-type:
+// The string / raw-string problem, and --resolve-payload-type-from-target-db:
 //   mqsh2influx only ever saw the *parsed* payload, so it recorded
 //   __payload__type = 'string' both for a quoted JSON string ("x") and for a
 //   bare one (x). v3 distinguishes them — 'string' and 'raw-string' — and
@@ -33,7 +33,7 @@
 //   raw-string points against 13 string ones, and all 13 are the payload '""'
 //   from one publisher. Mislabelling would make payload__type answer the same
 //   query differently on either side of the migration cutoff.
-//   --resolve-payload-type decides per measurement from the payload__type
+//   --resolve-payload-type-from-target-db decides per measurement from the payload__type
 //   values the target (or --resolve-url) already holds for that topic: exactly
 //   one of the two in its history means the publisher sends that, so the
 //   migrated points get it too. No history, or both present, means the type is
@@ -41,7 +41,7 @@
 //   and marked migration_note=undetermined_payload_type. 'raw-string' would be
 //   right for the overwhelming majority, but a guess stored as a field value
 //   cannot afterwards be told from one that was known — and would be taken as
-//   evidence by a later --resolve-payload-type run against this database.
+//   evidence by a later --resolve-payload-type-from-target-db run against this database.
 //   Note the consequence for counting: payload__type is the field every other
 //   point carries, so a plain "count all points" query misses these. Count
 //   migration_note='undetermined_payload_type' separately, or count a payload
@@ -123,9 +123,9 @@ const config = yargs(hideBin(process.argv))
     .describe('source-schema', 'tool that wrote the source database').choices('source-schema', SOURCE_SCHEMAS)
     .describe('keep-tag', 'tag key that must stay an InfluxDB tag; repeat for every key you ever passed via --static-tag (mqtt-json2influxdb schema only)').array('keep-tag')
     .describe('static-tag', 'constant tag attached to every migrated point, e.g. --static-tag.imported=mqsh2influx. Part of the series key, so it cannot be corrected afterwards. Unlike --keep-tag, which preserves a tag the source already carries')
-    .describe('resolve-payload-type', 'mqsh2influx only: decide string vs raw-string per measurement from the payload__type values the target already holds, rather than copying the source value (which recorded "string" for both). Measurements the target cannot decide get no payload__type at all, plus migration_note=undetermined_payload_type').boolean('resolve-payload-type')
-    .describe('resolve-scope-tag', 'restricts the --resolve-payload-type lookup to target series carrying this tag, e.g. --resolve-scope-tag.mqtt.url=mqtt://broker:1883. Use it when the target holds more than one broker under the same topic names')
-    .describe('resolve-url', 'database the --resolve-payload-type lookup reads, when that is not the target itself — needed when migrating into a fresh database, which holds no v3 history to decide from. Read-only').string('resolve-url')
+    .describe('resolve-payload-type-from-target-db', 'mqsh2influx only: decide string vs raw-string per measurement from the payload__type values the target already holds, rather than copying the source value (which recorded "string" for both). Measurements the target cannot decide get no payload__type at all, plus migration_note=undetermined_payload_type').boolean('resolve-payload-type-from-target-db')
+    .describe('resolve-scope-tag', 'restricts the --resolve-payload-type-from-target-db lookup to target series carrying this tag, e.g. --resolve-scope-tag.mqtt.url=mqtt://broker:1883. Use it when the target holds more than one broker under the same topic names')
+    .describe('resolve-url', 'database the --resolve-payload-type-from-target-db lookup reads, when that is not the target itself — needed when migrating into a fresh database, which holds no v3 history to decide from. Read-only').string('resolve-url')
     .describe('chunk-size', 'points per read/write batch')
     .describe('chunk-cells', 'cap on rows × columns per read; keeps responses small for measurements with very many field keys (e.g. zigbee2mqtt bridge topics)')
     .describe('from', 'only migrate points with time >= this (ISO 8601 or nanosecond epoch)').string('from')
@@ -135,7 +135,7 @@ const config = yargs(hideBin(process.argv))
     .default({
         'source-schema': 'mqtt-json2influxdb',
         'keep-tag': [],
-        'resolve-payload-type': false,
+        'resolve-payload-type-from-target-db': false,
         'chunk-size': 5000,
         'chunk-cells': 2_000_000,
         'marker-file': 'migrate-database.marker.json',
@@ -262,7 +262,7 @@ const markerConfig = {
     // Decides payload__type values and whether migration_note is written, so a
     // resume with a different setting would leave the import inconsistent in
     // exactly the same unfixable way a changed tag set would
-    resolvePayloadType: config.resolvePayloadType,
+    resolvePayloadTypeFromTargetDb: config.resolvePayloadTypeFromTargetDb,
     resolveScopeTag: RESOLVE_SCOPE_TAGS,
     resolveUrl: config.resolveUrl ?? null,
     // Bumped when the written tag or field set changes for the same options, so
@@ -390,11 +390,11 @@ async function main() {
     marker.notes.corruptFieldKeys = corruptFieldKeys;
     const noteCounts = new Map(Object.entries(marker.notes.migrationNote ?? {}));
 
-    // --resolve-payload-type: one query yields the payload__type values the
+    // --resolve-payload-type-from-target-db: one query yields the payload__type values the
     // target already holds for every measurement, optionally scoped to a single
     // broker when several share topic names in the same database.
     const targetPayloadTypes = new Map();
-    if (config.resolvePayloadType) {
+    if (config.resolvePayloadTypeFromTargetDb) {
         const scope = Object.entries(RESOLVE_SCOPE_TAGS)
             .map(([k, v]) => `${quoteId(k)} = ${quoteString(v)}`)
             .join(' AND ');
@@ -461,7 +461,7 @@ async function main() {
 
             // Decided once per measurement: every series of a topic describes
             // the same publisher, so they all resolve the same way
-            const payloadTypeOverride = config.resolvePayloadType
+            const payloadTypeOverride = config.resolvePayloadTypeFromTargetDb
                 ? resolvePayloadTypeFor(measurement, targetPayloadTypes)
                 : undefined;
 

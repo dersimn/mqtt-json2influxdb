@@ -63,7 +63,7 @@ Mosquitto, InfluxDB v1/v2, Grafana and a simulation-data generator.
   `migration_note` — belongs in `markerConfig`, or a crash plus a
   resume with different options silently yields an import tagged one way before
   the crash and another way after it, which the series key makes unfixable.
-    `--resolve-payload-type` exists because mqsh2influx recorded
+    `--resolve-payload-type-from-target-db` exists because mqsh2influx recorded
   `__payload__type = 'string'` for both a quoted JSON string and a bare one, so
   copying it mislabels 203,111,045 points — the live estate splits 438,417,820
   `raw-string` against 13 `string`, and all 13 are the payload `""` from one
@@ -117,7 +117,7 @@ Three invariants worth knowing:
 
 - Every point ever written by any version of *this* tool carries
   `payload__type`, with one deliberate exception: a migrated point whose type
-  `--resolve-payload-type` could not determine (tagged
+  `--resolve-payload-type-from-target-db` could not determine (tagged
   `migration_note=undetermined_payload_type`) is written without it. Both the migration script's counting and any "count all
   points" query rely on it. `mqsh2influx` data carries `__payload__type`
   instead, which is why the counting query takes the name from the schema's

@@ -47,7 +47,7 @@ describe('Source schemas', () => {
 describe('mqsh2influx → v3: round trip against the live bridge', () => {
     // In:       the MQTT payload
     // stored:   what mqsh2influx wrote for it (its own observed output)
-    // override: the --resolve-payload-type decision, where one applies
+    // override: the --resolve-payload-type-from-target-db decision, where one applies
     const cases = [
         {
             in: 'null',
